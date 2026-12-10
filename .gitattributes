@@ -1,0 +1,3 @@
+# Files stay byte for byte as they are: sphere_auth.py, sphere_kit.py and web/tv.js are checked against
+# their source (clients:check), and the shell scripts must keep LF.
+* -text
