@@ -1,0 +1,13 @@
+# The Fire TV signing key never goes into a repository (its password lives outside the project folder).
+firetv/sign.keystore
+firetv/*.keystore
+firetv/*.jks
+firetv/build/
+firetv/*.before-*.apk
+
+# Copies made before a change (history is here now)
+*.before-*
+
+__pycache__/
+*.pyc
+.venv/
