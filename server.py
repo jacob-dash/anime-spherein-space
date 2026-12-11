@@ -42,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1439,13 +1440,14 @@ INLINE_SCRIPT = re.compile(rb"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.S 
 
 # Content-Security-Policy of the pages: scripts only from this site or the page's own inline scripts
 # (by hash, worked out from the file), so text from AniList or a source can never run as script.
-APP_CSP = ("default-src 'self'; script-src 'self' {scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
+APP_CSP = ("default-src 'self'; script-src 'self' {scripts} 'report-sample'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
            "media-src 'self' blob:; connect-src 'self'; frame-src 'self'; worker-src 'self' blob:; font-src 'self' data:; "
-           "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
+           "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'; report-uri /csp-report")
 # The player also fetches video straight from CDNs that allow it (direct play), and renders ASS subtitles in WebAssembly.
-PLAYER_CSP = ("default-src 'self'; script-src 'self' {scripts} 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+PLAYER_CSP = ("default-src 'self'; script-src 'self' {scripts} 'report-sample' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
               "img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' https:; worker-src 'self' blob:; "
-              "font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+              "font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; "
+              "report-uri /csp-report")
 MESSAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 DATA_CSP = "default-src 'none'; frame-ancestors 'none'"
 
@@ -1454,6 +1456,66 @@ def script_hashes(body):
     # Browsers hash the script as parsed, with CRLF and CR line ends turned into LF.
     texts = (s.replace(b"\r\n", b"\n").replace(b"\r", b"\n") for s in INLINE_SCRIPT.findall(body))
     return " ".join("'sha256-" + base64.b64encode(hashlib.sha256(s).digest()).decode() + "'" for s in texts)
+
+
+# ---- the pages' own health ----
+# A page whose scripts the browser refuses still answers 200, so /healthz alone would say nothing if a CSP mismatch
+# left it blank (manga, 2026-12-10). The CSPs ask browsers to report what they block (report-uri, with a sample of
+# the script); a report counts only when the sample is the start of one of that page's own inline scripts (not an
+# extension's) under the policy served now. One process serves the site, so the report is kept in memory: /healthz
+# says ok: false until a deploy (a restart) changes the page or its policy, and the monitor shows it as degraded.
+_page_blocked = {}   # sha256 of the policy -> what was blocked
+PAGE_REPORT_SECONDS = 2 * 86_400
+
+
+def _squash(text):
+    return " ".join(str(text).split())
+
+
+def page_policies():
+    """(body, policy) of each page that runs inline scripts, as served now."""
+    out = []
+    for args in ((WEB / "index.html", None, APP_CSP), (PLAYERS / "librewolf-player.html", player_page, PLAYER_CSP)):
+        with suppress(Exception):
+            found = asset(*args)
+            if found and found[0] is not None and found[2]:
+                out.append((found[0], found[2]))
+    return out
+
+
+def note_page_report(data):
+    report = data.get("csp-report") if isinstance(data, dict) else None
+    if not isinstance(report, dict):
+        return
+    directive = str(report.get("effective-directive") or report.get("violated-directive") or "")
+    sample = _squash(report.get("script-sample") or "")
+    if str(report.get("blocked-uri") or "") != "inline" or not directive.startswith("script-src") or len(sample) < 8:
+        return
+    for body, policy in page_policies():
+        if _squash(report.get("original-policy") or "") != _squash(policy):
+            continue   # an old copy of the page in some tab, or another page
+        texts = (_squash(s.replace(b"\r\n", b"\n").replace(b"\r", b"\n").decode("utf-8", "replace"))[:400]
+                 for s in INLINE_SCRIPT.findall(body))
+        if any(t.startswith(sample) for t in texts):
+            key = hashlib.sha256(policy.encode()).hexdigest()
+            page = urlsplit(str(report.get("document-uri") or "")).path[:200] or "/"
+            if key not in _page_blocked:
+                log(f"[page] a browser blocked this page's own script ({page}: {sample[:40]!r})")
+            _page_blocked[key] = {"at": time.time(), "page": page}
+            return
+
+
+def page_problem():
+    """The /healthz problem while browsers report a page's own script blocked under the policy served now."""
+    if not _page_blocked:
+        return None
+    current = {hashlib.sha256(policy.encode()).hexdigest() for _, policy in page_policies()}
+    for key, found in list(_page_blocked.items()):
+        if key not in current or time.time() - found["at"] > PAGE_REPORT_SECONDS:
+            _page_blocked.pop(key, None)
+        else:
+            return f"browsers block the page's script ({found['page']}), so it does not load"
+    return None
 
 
 # Text answers (pages, scripts, JSON, playlists, subtitles) go out gzipped to whoever accepts it: the tunnel
@@ -1780,6 +1842,10 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, query, method = url.path, parse_qs(url.query), self.command
         one = lambda name: (query.get(name) or [""])[0].strip()  # noqa: E731
+        if path == "/csp-report" and method == "POST":
+            data = self.body() if self.who() else {}
+            note_page_report(data)
+            return self.send(204, b"")
         if method == "POST":
             origin = self.headers.get("Origin")
             if (origin is not None and urlsplit(origin).netloc.lower() != host) or self.from_elsewhere():
@@ -1788,7 +1854,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/healthz":
             # Up means this process answers. The database holds a picture cache and the access list, and both
             # have a fallback, so its state is reported ("db") without taking the site (or the pod) down.
-            return self.json(200, health(True, db=bool(DB.health())))
+            problem = page_problem()   # still 200: the process serves, the page itself is broken
+            return self.json(200, health(not problem, db=bool(DB.health()), **({"problems": [problem]} if problem else {})))
         user = self.who()
         html = lambda text, status=200, extra=None: self.send(  # noqa: E731
             status, text, "text/html; charset=utf-8", {"Content-Security-Policy": MESSAGE_CSP, **(extra or {})})
