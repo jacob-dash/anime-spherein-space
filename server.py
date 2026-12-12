@@ -131,7 +131,7 @@ if not (_console(sys.stdout) and _console(sys.stderr)) and not os.environ.get("S
 import httpcore  # noqa: E402
 import httpx  # noqa: E402
 from sphere_auth import identity as sphere_identity  # noqa: E402
-from sphere_kit import health, write_atomic  # noqa: E402
+from sphere_kit import build_info, health, write_atomic  # noqa: E402
 import sphere_pg  # noqa: E402
 
 sys.path.insert(0, str(ANIMDL))
@@ -1855,7 +1855,8 @@ class Handler(BaseHTTPRequestHandler):
             # Up means this process answers. The database holds a picture cache and the access list, and both
             # have a fallback, so its state is reported ("db") without taking the site (or the pod) down.
             problem = page_problem()   # still 200: the process serves, the page itself is broken
-            return self.json(200, health(not problem, db=bool(DB.health()), **({"problems": [problem]} if problem else {})))
+            return self.json(200, health(not problem, db=bool(DB.health()), **({"problems": [problem]} if problem else {}),
+                                         build=build_info(ROOT)))
         user = self.who()
         html = lambda text, status=200, extra=None: self.send(  # noqa: E731
             status, text, "text/html; charset=utf-8", {"Content-Security-Policy": MESSAGE_CSP, **(extra or {})})

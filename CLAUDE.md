@@ -1,0 +1,49 @@
+# AnimeViewer (anime.spherein.space)
+
+A private anime player for phones, desktops and TVs: AniList (through NewsMap's `/api/anime/*` routes, the only
+AniList client) for the catalogue, a local AnimDL checkout (`../animdl`) for the streams, relayed through
+`server.py` (standard library HTTP server plus httpx). `web/` is the page, `firetv/` the Fire TV app. Port 8796.
+Served from k3s (Deployment, 1 replica: the stream registry is per process) behind the spherein.space gateway;
+data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's private notes (SPHERE.md).
+
+## Tests
+
+- Run with the server's own interpreter, the animdl checkout's venv (Python 3.13), from this folder:
+  `../animdl/.venv/Scripts/python.exe -m unittest discover -s tests` (28 tests, about 5 s).
+- They need no network and no database: `tests/test_server.py` sets `SPHERE_PG=off`, a throwaway data folder,
+  key, owner list and a NewsMap stand-in before importing `server.py`. Keep it that way for new tests.
+- The pre-push hook (`.githooks/pre-push`) runs the same suite: `sh .githooks/pre-push`. Enable once per clone:
+  `git config privacy-guard.localhooks .githooks`. `SPHERE_CHECKS=off git push` skips it.
+- Never start a copy on 8796 or against the live database.
+
+## Deploy and roll back (pointers only)
+
+- Deploy: `scripts/apply-anime.sh` in the k8s kit (`sphere-server/k8s`), run inside the cluster's WSL distro.
+  Re-run it after changing the owner ids (ConfigMap `anime-owners`).
+- Roll back to the Windows copy: `scripts/cutover-anime.ps1 -Rollback` in the same kit (it moves the parked on-flag
+  back).
+- `/healthz` is always 200 with `{"ok", "db", "build"}`: a database outage must not fail the probe.
+
+## Never
+
+- Never edit `sphere_auth.py`, `sphere_kit.py` or `web/tv.js`: they are generated from the gateway repo's
+  `clients/` and checked for drift. Change them there and sync. `.gitattributes` keeps every file byte for byte.
+- `sphere_pg.py` is the same file in manga, west and anime: change one, copy it to the other two.
+- Packages: edit `requirements.in`, then `pip-compile --generate-hashes`; the image installs `requirements.txt`
+  with `--require-hashes`, and the animdl venv must get the same set.
+- Every outgoing fetch goes through `PublicOnly` (no private, loopback, link-local or tunnelled addresses); NewsMap
+  is the only exception. Don't add a client that bypasses it.
+- Loopback POSTs need the `X-Anime-Token` local token; a tab on localhost is read-only. Cross-site requests are
+  refused on POSTs, the side-effect GETs and `/m/`.
+- Guests (amr `guest`): default provider only, a token budget and relay caps (429 + Retry-After), plays limited per
+  visitor. Check `amr` on every new route.
+- Blank-page check: inline scripts are allowed by CSP hash, computed the way browsers do (CRLF turned into LF).
+  Never hash raw bytes. Keep `'report-sample'` and `report-uri /csp-report`.
+- No own AniList token and no second login: AniList through NewsMap, identity only from the gateway's v2
+  assertion (`expectHost` pinned).
+- No personal data, machine paths, secret locations or the Fire TV signing key in the repo (a privacy guard checks
+  every commit).
+
+## Bugs and regressions
+- Before fixing a bug, write a test that fails because of it, then fix it and watch the test pass. Keep the test.
+- For a production incident, reproduce it locally from the live state (a copy of the data, never the live store) before changing code, and call it fixed only when that same reproduction is clean.

@@ -148,6 +148,7 @@ class Site(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIs(data["ok"], True)
         self.assertIn("db", data)
+        self.assertEqual(set(data["build"]), {"commit", "dirty", "built_at", "source"})
 
     def test_unknown_host_is_refused(self):
         self.assertEqual(self.ask("/healthz", host="evil.example")[0], 403)
