@@ -9,7 +9,7 @@ data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's
 ## Tests
 
 - Run with the server's own interpreter, the animdl checkout's venv (Python 3.13), from this folder:
-  `../animdl/.venv/Scripts/python.exe -m unittest discover -s tests` (28 tests, about 5 s).
+  `../animdl/.venv/Scripts/python.exe -m unittest discover -s tests` (38 tests, about 5 s).
 - They need no network and no database: `tests/test_server.py` sets `SPHERE_PG=off`, a throwaway data folder,
   key, owner list and a NewsMap stand-in before importing `server.py`. Keep it that way for new tests.
 - The pre-push hook (`.githooks/pre-push`) runs the same suite: `sh .githooks/pre-push`. Enable once per clone:

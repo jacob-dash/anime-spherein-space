@@ -46,7 +46,7 @@ class NewsMapStub(BaseHTTPRequestHandler):
         if self.path.startswith("/api/anime/search"):
             return self.answer({"results": [{"id": 1, "title": "Show"}, {"id": 2, "title": "Adult", "adult": True}]})
         if self.path.startswith("/api/anime/media/"):
-            return self.answer({"id": 1, "title": "Show", "romaji": "Shou", "related": [], "recommended": []})
+            return self.answer({"id": 1, "mal": 99, "title": "Show", "romaji": "Shou", "related": [], "recommended": []})
         if self.path.startswith("/api/anime/watching"):
             return self.answer({"connected": True, "entries": [{"id": 1, "title": "Show", "progress": 3}]})
         if self.path.startswith("/api/anime/slow"):
@@ -115,6 +115,8 @@ class Site(unittest.TestCase):
     def setUp(self):
         server.cache.data.clear()
         server.guest_budget.seen.clear()
+        server.progress_kv.data.clear()
+        server.picks_kv.data.clear()
         NewsMapStub.calls.clear()
 
     def ask(self, path, method="GET", headers=None, body=None, who=None, host=HOST):
@@ -295,7 +297,7 @@ class Site(unittest.TestCase):
                 self.assertTrue(server.public_ip(ip))
 
     def test_fetching_clients_refuse_this_pc_and_the_home_network(self):
-        for client in (server.scrape, server.relay):
+        for client in (server.scrape, server.relay, server.aniskip):
             for url in (f"http://127.0.0.1:{newsmap.server_port}/api/anime/watching", "http://localhost:3001/",
                         "http://10.77.0.1:3001/", "http://192.168.4.1/", "http://[::1]:3001/"):
                 with self.subTest(url):
@@ -430,6 +432,140 @@ class Site(unittest.TestCase):
 
     def test_search_hides_adult_titles(self):
         self.assertEqual(self.ask("/api/find?q=show", who="owner")[2], {"results": [{"id": 1, "title": "Show"}]})
+
+    # ---- progress on every device ----
+    def save(self, entries, who="owner", **kw):
+        return self.ask("/api/progress", method="POST", body={"entries": entries}, who=who, **kw)
+
+    def test_progress_newest_copy_wins(self):
+        now = int(time.time() * 1000)
+        phone = {"id": 5, "name": "Show", "ep": 3, "time": 300.5, "duration": 1420, "seen": [1, 2], "dub": False,
+                 "src": "hd-1|1080", "cover": "https://img.example/c.jpg", "updated": now}
+        self.assertEqual(self.save({"a:5": phone})[2], {"saved": 1})
+        self.assertEqual(self.save({"a:5": {**phone, "ep": 1, "updated": now - 5000}})[2], {"saved": 0})   # older: ignored
+        status, _, data = self.ask("/api/progress", who="owner")
+        self.assertEqual((status, data["writable"]), (200, True))
+        got = data["entries"]["a:5"]
+        self.assertEqual((got["ep"], got["time"], got["seen"], got["src"]), (3, 300.5, [1, 2], "hd-1|1080"))
+        self.assertEqual(self.save({"a:5": {"gone": True, "updated": now + 1000}})[2], {"saved": 1})
+        self.assertEqual(self.ask("/api/progress", who="owner")[2]["entries"]["a:5"], {"gone": True, "updated": now + 1000})
+
+    def test_progress_keeps_only_known_fields(self):
+        now = int(time.time() * 1000)
+        self.save({"a:6": {"updated": now, "name": "x" * 500, "cover": "javascript:alert(1)", "ep": True, "time": -4,
+                           "seen": [1, "2", None, 3.5, 10 ** 9], "extra": "<script>", "id": "6"}})
+        got = server.progress_kv.get("a:6")
+        self.assertEqual((len(got["name"]), got["cover"], got["ep"], got["time"], got["seen"], got["id"]), (200, "", None, 0, [1, 3.5], None))
+        self.assertNotIn("extra", got)
+        for bad in ({"x:1": {"updated": now}}, {"a:7": {"updated": "soon"}}, {"a:7": {"updated": now + 10 ** 10}},
+                    {"u:https://a b": {"updated": now}}, {f"a:{n}": {"updated": now} for n in range(21)}, {}):
+            with self.subTest(bad=str(bad)[:40]):
+                self.assertEqual(self.save(bad)[0], 400)
+        self.assertEqual(set(server.progress_kv.all()), {"a:6"})   # a bad batch writes nothing
+
+    def test_progress_body_may_carry_a_long_show(self):
+        entry = {"updated": int(time.time() * 1000), "name": "Long", "seen": list(range(1, 1101))}
+        self.assertEqual(self.save({"a:21": entry})[2], {"saved": 1})
+        self.assertEqual(len(server.progress_kv.get("a:21")["seen"]), 1100)
+
+    def test_progress_is_the_owners_alone(self):
+        self.save({"a:5": {"updated": int(time.time() * 1000), "name": "Show"}})
+        self.assertEqual(self.ask("/api/progress", who="guest")[2], {"entries": {}, "writable": False})
+        self.assertEqual(self.save({"a:8": {"updated": int(time.time() * 1000)}}, who="guest")[0], 403)
+        status, _, data = self.local("/api/progress")   # this PC: may look, cannot write without the token
+        self.assertEqual((status, data["writable"], list(data["entries"])), (200, False, ["a:5"]))
+        self.assertEqual(self.save({"a:8": {"updated": 1}}, who=None, host=f"127.0.0.1:{self.site.server_port}",
+                                   headers={"Sec-Fetch-Site": "none"})[0], 403)
+        self.assertEqual(self.save({"a:9": {"updated": 1}}, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(set(server.progress_kv.all()), {"a:5"})
+
+    def test_old_progress_is_let_go(self):
+        old, server.PROGRESS_KEPT = server.PROGRESS_KEPT, 3
+        try:
+            now = int(time.time() * 1000)
+            server.progress_kv.put_many({f"a:{n}": {"updated": now - n} for n in range(1, 6)}
+                                        | {"a:99": {"gone": True, "updated": now - 200 * 86_400_000}})
+            self.assertEqual(set(server.load_progress()), {"a:1", "a:2", "a:3"})
+            self.assertEqual(set(server.progress_kv.all()), {"a:1", "a:2", "a:3"})
+        finally:
+            server.PROGRESS_KEPT = old
+
+    # ---- a show picked by hand ----
+    def test_a_picked_show_stands_in_for_the_match(self):
+        auto = {"url": "https://src.example/watch/s2", "name": "Show 2", "anilist": None, "sub": 12, "dub": 0}
+        right = {"url": "https://src.example/watch/s1", "name": "Show", "anilist": None, "sub": 24, "dub": 24}
+        saved = server.match, server.provider_for
+        server.match = lambda anilist_id: {"match": auto, "candidates": [auto, right]}
+        server.provider_for = lambda url, guest=False: (None, None, "test")
+        try:
+            self.assertNotIn("picked", self.ask("/api/match?id=5", who="owner")[2])
+            pick = {"id": 5, "url": right["url"], "name": "Show"}
+            self.assertEqual(self.ask("/api/pick", method="POST", body=pick, who="guest")[0], 403)
+            self.assertEqual(self.ask("/api/pick", method="POST", body=pick, who="owner")[2], {"picked": True})
+            for who in ("owner", "guest"):
+                data = self.ask("/api/match?id=5", who=who)[2]
+                self.assertEqual((data["match"], data["picked"]), (right, True))
+            self.assertEqual(self.ask("/api/pick", method="POST", body={"id": 5, "url": None}, who="owner")[2], {"picked": False})
+            self.assertEqual(self.ask("/api/match?id=5", who="owner")[2]["match"], auto)
+            for bad in ({"id": True, "url": right["url"]}, {"id": "5", "url": right["url"]}, {"id": 5, "url": 7}):
+                self.assertEqual(self.ask("/api/pick", method="POST", body=bad, who="owner")[0], 400)
+        finally:
+            server.match, server.provider_for = saved
+
+    def test_a_pick_must_be_a_known_show_page(self):
+        status = self.ask("/api/pick", method="POST", body={"id": 5, "url": "ftp://x/watch/a"}, who="owner")[0]
+        self.assertEqual(status, 400)
+        self.assertEqual(server.picks_kv.all(), {})
+
+    # ---- skip times ----
+    def test_skip_times_are_checked(self):
+        data = {"found": True, "results": [
+            {"interval": {"startTime": 54.711, "endTime": 145.111}, "skipType": "op", "episodeLength": 1435.122},
+            {"interval": {"startTime": 1338.2, "endTime": 1428.2}, "skipType": "ed", "episodeLength": 1435},
+            {"interval": {"startTime": 10, "endTime": 12}, "skipType": "op"},                       # too short
+            {"interval": {"startTime": "1", "endTime": 90}, "skipType": "op"},                      # not a number
+            {"interval": {"startTime": 1, "endTime": 90}, "skipType": "<img>"},                     # unknown kind
+            "junk"]}
+        self.assertEqual(server.shape_skips(data), [
+            {"type": "op", "start": 54.71, "end": 145.11, "length": 1435.12},
+            {"type": "ed", "start": 1338.2, "end": 1428.2, "length": 1435}])
+        self.assertEqual(server.shape_skips({"found": False, "results": [data["results"][0]]}), [])
+        self.assertEqual(server.shape_skips(None), [])
+
+    def test_skip_times_by_mal_id_and_asked_once(self):
+        asked, saved = [], server.fetch_skips
+        server.fetch_skips = lambda mal, ep: asked.append((mal, ep)) or [{"type": "op", "start": 1, "end": 90, "length": 0}]
+        try:
+            for _ in range(2):
+                status, _, data = self.ask("/api/skips?id=1&ep=3", who="owner")
+                self.assertEqual((status, data["skips"][0]["end"]), (200, 90))
+            self.assertEqual(asked, [(99, 3)])
+            for path in ("/api/skips?id=1&ep=0", "/api/skips?id=1&ep=1.5", "/api/skips?id=x&ep=1"):
+                self.assertEqual(self.ask(path, who="owner")[0], 400, path)
+            self.assertEqual(self.ask("/api/skips?id=1&ep=3", who="owner", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+            server.fetch_skips = lambda mal, ep: None   # AniSkip down: no skips, and asked again next time
+            self.assertEqual(self.ask("/api/skips?id=1&ep=4", who="owner")[2], {"skips": []})
+            self.assertIsNone(server.cache.fresh(("skips", 99, 4), 86400))
+        finally:
+            server.fetch_skips = saved
+
+    # ---- source health ----
+    def test_stats_count_plays_and_relays_for_the_owner(self):
+        server.play_stats.clear(); server.host_stats.clear()
+        server.count_play("miruro", "ok"); server.count_play("miruro", "timeout")
+        server.count_relay("cdn.example", True); server.count_relay("cdn.example", False); server.count_relay("ok.example", True)
+        status, _, data = self.ask("/api/stats", who="owner")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["plays"]["miruro"], {"ok": 1, "none": 0, "timeout": 1, "error": 0})
+        self.assertEqual([(h["host"], h["ok"], h["failed"]) for h in data["hosts"]], [("cdn.example", 1, 1), ("ok.example", 1, 0)])
+        self.assertEqual(self.ask("/api/stats", who="guest")[0], 403)
+        old, server.STATS_HOSTS = server.STATS_HOSTS, 4
+        try:
+            for n in range(10):
+                server.count_relay(f"h{n}.example", True)
+            self.assertLessEqual(len(server.host_stats), 4)
+        finally:
+            server.STATS_HOSTS = old
 
 
 if __name__ == "__main__":

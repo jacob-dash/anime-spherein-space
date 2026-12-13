@@ -201,11 +201,16 @@ class Problem(Exception):
 
 
 # PostgreSQL since 2026-12-09 (art.json and access.json in the data folder before): table art (AniList id ->
-# [checked at, picture url]) and table settings (key "access": {"allowed_ids": [...]}).
-DB = sphere_pg.Db("anime", ROOT, [sphere_pg.kv_table_sql("art") + "; " + sphere_pg.kv_table_sql("settings")],
+# [checked at, picture url]) and table settings (key "access": {"allowed_ids": [...]}). Since 2026-12-13 also
+# progress (the owner's watch progress, one row per show, shared by every device) and picks (AniList id -> the
+# AnimDL show chosen by hand when the automatic match was wrong). Migrations are append-only.
+DB = sphere_pg.Db("anime", ROOT, [sphere_pg.kv_table_sql("art") + "; " + sphere_pg.kv_table_sql("settings"),
+                                  sphere_pg.kv_table_sql("progress") + "; " + sphere_pg.kv_table_sql("picks")],
                   lambda text: Problem(503, text), log, STATE)
 art_kv = sphere_pg.KV(DB, "art", "art.json")
 settings = sphere_pg.KV(DB, "settings", "access.json")
+progress_kv = sphere_pg.KV(DB, "progress", "progress.json")
+picks_kv = sphere_pg.KV(DB, "picks", "picks.json")
 
 
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -703,6 +708,204 @@ def mark_watched(media_id, episode):
     if saved.get("changed"):
         log(f"[anilist] marked {media_id} episode {episode} ({saved.get('status')})")
     return {"progress": saved.get("progress"), "status": saved.get("status"), "changed": bool(saved.get("changed"))}
+
+
+# ------------------------------------------------------ watch progress ----
+# Where the owner stopped in each show (episode, seconds, watched episodes, sub or dub, the source that last
+# played), kept here so a show stopped on the phone resumes on the TV. The page keeps its own copy and sends
+# what changed; per show the newest copy (by the page's "updated" time) wins. A removed show is kept as
+# {"gone": true, "updated"} for a while, so a device that still has it does not bring it back.
+PROGRESS_KEY = re.compile(r"a:\d{1,9}|u:https?://[^\s\x00-\x1f\x7f]{1,400}")
+PROGRESS_KEPT, PROGRESS_GONE_DAYS = 300, 90
+PROGRESS_BODY = 128 * 1024   # a POST of up to 20 shows, each with its list of watched episodes
+
+
+def _text(value, most):
+    return value[:most] if isinstance(value, str) and not CONTROL.search(value) else ""
+
+
+def _https(value):
+    value = _text(value, 500)
+    return value if value.startswith("https://") else ""
+
+
+def _amount(value, low, high):
+    """A plain number in [low, high], else None (booleans are not numbers here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or not low <= value <= high:
+        return None
+    return int(value) if value == int(value) else float(value)
+
+
+def clean_progress(key, entry):
+    """One show's progress as the page sent it, reduced to the known fields with their types and sizes."""
+    if not isinstance(key, str) or not PROGRESS_KEY.fullmatch(key) or not isinstance(entry, dict):
+        raise Problem(400, "Bad progress")
+    updated = _amount(entry.get("updated"), 1, time.time() * 1000 + 86_400_000)   # a day of clock difference
+    if updated is None:
+        raise Problem(400, "Bad progress")
+    if entry.get("gone"):
+        return {"gone": True, "updated": int(updated)}
+    seen = entry.get("seen") if isinstance(entry.get("seen"), list) else []
+    url = _text(entry.get("url"), 400)
+    out = {
+        "updated": int(updated),
+        "id": _amount(entry.get("id"), 1, 999_999_999) if isinstance(entry.get("id"), int) else None,
+        "url": url if urlsplit(url).scheme in ("http", "https") else None,
+        "name": _text(entry.get("name"), 200), "cover": _https(entry.get("cover")), "banner": _https(entry.get("banner")),
+        "ep": _amount(entry.get("ep"), 0, 100000), "dub": entry.get("dub") is True,
+        "time": _amount(entry.get("time"), 0, 86400) or 0, "duration": _amount(entry.get("duration"), 0, 86400) or 0,
+        "seen": sorted({n for n in (_amount(s, 0, 100000) for s in seen[:5000]) if n is not None})[:3000],
+    }
+    if _text(entry.get("src"), 80):
+        out["src"] = _text(entry.get("src"), 80)
+    return out
+
+
+def save_progress(entries):
+    """Keeps each show's copy when it is newer than the one here. Returns how many were taken."""
+    if not isinstance(entries, dict) or not 0 < len(entries) <= 20:
+        raise Problem(400, "Bad progress")
+    cleaned = {k: clean_progress(k, v) for k, v in entries.items()}   # all checked before any is written
+    taken = 0
+    for key, entry in cleaned.items():
+        def newer(doc, entry=entry):
+            if (doc.get("updated") or 0) >= entry["updated"]:
+                return False
+            doc.clear()
+            doc.update(entry)
+            return True
+        taken += bool(progress_kv.change_one(key, newer))
+    return taken
+
+
+def load_progress():
+    """Every show's progress; past PROGRESS_KEPT shows the oldest go, and old removals are forgotten."""
+    found = progress_kv.all()
+    cutoff = (time.time() - PROGRESS_GONE_DAYS * 86400) * 1000
+    ordered = sorted(found.items(), key=lambda kv: -(kv[1].get("updated") or 0) if isinstance(kv[1], dict) else 0)
+    drop = [k for n, (k, v) in enumerate(ordered)
+            if not isinstance(v, dict) or n >= PROGRESS_KEPT or (v.get("gone") and (v.get("updated") or 0) < cutoff)]
+    for key in drop:
+        progress_kv.delete(key)
+        found.pop(key, None)
+    return found
+
+
+# ------------------------------------------------------- chosen matches ----
+# When the automatic match finds the wrong show (a title match picks another season), the owner picks the right
+# one on the show page. The choice is kept here, for every device and guest link, until it is changed or cleared.
+
+def pick_for(anilist_id):
+    try:
+        found = picks_kv.get(str(anilist_id))
+    except Problem:   # without the database the automatic match still answers
+        return None
+    return found if isinstance(found, dict) and isinstance(found.get("url"), str) else None
+
+
+def with_pick(anilist_id, found):
+    """The match answer with the hand-picked show in place of the automatic one, when there is one."""
+    chosen = pick_for(anilist_id)
+    if not chosen:
+        return found
+    listed = next((c for c in found.get("candidates") or () if c.get("url") == chosen["url"]), None)
+    best = listed or {"url": chosen["url"], "name": chosen.get("name") or "", "anilist": None, "sub": None, "dub": None}
+    return {**found, "match": best, "picked": True}
+
+
+def save_pick(anilist_id, url, name):
+    if url is None:
+        picks_kv.delete(str(anilist_id))
+        log(f"[pick] {anilist_id}: back to the automatic match")
+        return {"picked": False}
+    provider_for(url)   # only a show page one of AnimDL's providers knows
+    picks_kv.put(str(anilist_id), {"url": url, "name": _text(name, 200), "at": int(time.time())})
+    log(f"[pick] {anilist_id}: chosen by hand")
+    return {"picked": True}
+
+
+# ---------------------------------------------------------- skip times ----
+# Opening, ending and recap times from AniSkip (crowd-sourced, keyed by MyAnimeList id and episode), for the
+# player's "Skip intro" button. Each answer comes with the length of the upload it was timed on; the page keeps
+# only those that fit the video it is playing. Never a reason for playback to fail: no answer is no skips.
+SKIP_TYPES = ("op", "ed", "mixed-op", "mixed-ed", "recap")
+aniskip = public_only(httpx.Limits(max_connections=8, max_keepalive_connections=2), timeout=8,
+                      headers={"User-Agent": "AnimeViewer", "Accept": "application/json"})
+
+
+def shape_skips(data):
+    out = []
+    for r in (data.get("results") or []) if isinstance(data, dict) and data.get("found") else []:
+        if not isinstance(r, dict) or r.get("skipType") not in SKIP_TYPES or not isinstance(r.get("interval"), dict):
+            continue
+        start = _amount(r["interval"].get("startTime"), 0, 86400)
+        end = _amount(r["interval"].get("endTime"), 0, 86400)
+        length = _amount(r.get("episodeLength"), 0, 86400) or 0
+        if start is not None and end is not None and end - start >= 5:
+            out.append({"type": r["skipType"], "start": round(start, 2), "end": round(end, 2), "length": round(length, 2)})
+    return out[:12]
+
+
+def fetch_skips(mal, episode):
+    params = [("types", t) for t in SKIP_TYPES] + [("episodeLength", "0")]
+    try:
+        r = aniskip.get(f"https://api.aniskip.com/v2/skip-times/{mal}/{episode}", params=params)
+        return shape_skips(r.json()) if r.status_code in (200, 404) else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+def skips(anilist_id, episode):
+    mal = info(anilist_id).get("mal")
+    if not isinstance(mal, int) or isinstance(mal, bool) or mal <= 0 or not isinstance(episode, int) or episode <= 0:
+        return []
+    def make():
+        found = fetch_skips(mal, episode)
+        if found is None:   # AniSkip did not answer: asked again in a while, not for a whole day
+            raise Problem(502, "no skip times")
+        return found
+    try:
+        return cache.get(("skips", mal, episode), 86400, make)
+    except Problem:
+        return []
+
+
+# --------------------------------------------------------- source health ----
+# Since the start of this process: how extractions went per provider, and how the relay fared per host (the
+# addresses a source registered). /api/stats shows it to the owner, so a provider or CDN that broke shows up
+# before it fails mid-episode. Memory only: a restart starts it again.
+STATS_HOSTS = 300
+stats_lock = threading.Lock()
+stats_started = time.time()
+play_stats = {}    # provider -> {"ok", "none", "timeout", "error"}
+host_stats = {}    # relay host -> [ok, failed, last failure]
+
+
+def count_play(provider, outcome):
+    with stats_lock:
+        row = play_stats.setdefault(str(provider)[:40], {"ok": 0, "none": 0, "timeout": 0, "error": 0})
+        row[outcome] += 1
+
+
+def count_relay(host, ok):
+    with stats_lock:
+        row = host_stats.get(host)
+        if row is None:
+            if len(host_stats) >= STATS_HOSTS:   # the quietest half goes
+                for k in sorted(host_stats, key=lambda k: sum(host_stats[k][:2]))[: STATS_HOSTS // 2]:
+                    del host_stats[k]
+            row = host_stats[host] = [0, 0, 0]
+        row[0 if ok else 1] += 1
+        if not ok:
+            row[2] = int(time.time())
+
+
+def stats():
+    with stats_lock:
+        hosts = sorted(host_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0]))[:50]
+        return {"since": int(stats_started), "plays": {k: dict(v) for k, v in play_stats.items()},
+                "hosts": [{"host": CONTROL.sub("", h)[:100], "ok": ok, "failed": bad, "lastFailed": at or None}
+                          for h, (ok, bad, at) in hosts]}
 
 
 # -------------------------------------------------------------- AnimDL ----
@@ -1319,7 +1522,12 @@ html.tv #player.tvlift .libassjs-canvas, html.tv #player.tvopts .libassjs-canvas
         rest();
         if (focused() || menuOpen()) { wake(); return; }   // in the buttons or a menu: tv.js moves between them
         const k = event.key, stop = () => { event.preventDefault(); event.stopImmediatePropagation(); };
-        if (k === 'Enter' || k === ' ') { stop(); if (event.repeat) return; video.paused ? video.play() : video.pause(); return; }
+        if (k === 'Enter' || k === ' ') {
+            stop(); if (event.repeat) return;
+            // While "Skip intro" (or ending, recap) is offered, OK takes it, as on a streaming service's player.
+            if (typeof window.skipNow === 'function' && window.skipNow()) return;
+            video.paused ? video.play() : video.pause(); return;
+        }
         if (k === 'ArrowLeft' || k === 'ArrowRight') {
             stop();
             if (event.repeat) { if (Date.now() - lastRep < 220) return; lastRep = Date.now(); }
@@ -1651,7 +1859,7 @@ class Server(ThreadingHTTPServer):
 # Headers that only a request through the tunnel carries (Cloudflare's, and the gateway's X-Forwarded-*).
 LOCAL_NEVER = ("Cf-Connecting-IP", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Sphere-Auth")
 # Routes whose GET does work (searches a source, takes a source slot): never for a page on another site.
-SIDE_EFFECT_GETS = ("/api/match", "/api/episodes", "/api/play")
+SIDE_EFFECT_GETS = ("/api/match", "/api/episodes", "/api/play", "/api/skips")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1817,12 +2025,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and not self.body_read:   # its body is still on the connection
                 self.close_connection = True
 
-    def body(self):
+    def body(self, most=4096):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if not 0 <= length <= 4096:
+        if not 0 <= length <= most:
             self.close_connection = True
             raise Problem(400, "Bad request")
         raw = self.rfile.read(length)
@@ -1888,7 +2096,7 @@ class Handler(BaseHTTPRequestHandler):
                 guest_budget.take(visitor, cost)
 
         if method == "POST":
-            data = self.body()
+            data = self.body(PROGRESS_BODY if path == "/api/progress" else 4096)
             if guest:
                 return self.json(403, {"error": "A guest link cannot change anything here."})
             if local and not server.trust_loopback and not self.local_token_ok():
@@ -1898,6 +2106,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(media_id, int) or media_id <= 0:
                     raise Problem(400, "Unknown show")
                 return self.json(200, mark_watched(media_id, episode))
+            if path == "/api/progress":
+                return self.json(200, {"saved": save_progress(data.get("entries"))})
+            if path == "/api/pick":
+                media_id, url = data.get("id"), data.get("url")
+                if not isinstance(media_id, int) or isinstance(media_id, bool) or not 0 < media_id < 10**9:
+                    raise Problem(400, "Unknown show")
+                if url is not None and not isinstance(url, str):
+                    raise Problem(400, "Unknown show")
+                return self.json(200, save_pick(media_id, url, data.get("name")))
             return self.json(404, {"error": "Not found"})
 
         # ---- the app ----
@@ -1934,6 +2151,15 @@ class Handler(BaseHTTPRequestHandler):
             # On this PC the page can look but not write (no token in a browser): it is told so, and leaves
             # "episode watched" to NewsMap's own watch detector instead of asking and being refused.
             return self.json(200, {**watching(one("refresh") == "1"), **({"readonly": True} if local and not server.trust_loopback else {})})
+        if path == "/api/progress":
+            # The owner's own progress: a guest link has none here (its page keeps its own on the device).
+            if guest:
+                return self.json(200, {"entries": {}, "writable": False})
+            return self.json(200, {"entries": load_progress(), "writable": not (local and not server.trust_loopback)})
+        if path == "/api/stats":
+            if guest:
+                return self.json(403, {"error": "Not for guest links."})
+            return self.json(200, stats())
         if path == "/api/calendar":
             return self.json(200, calendar())
         if path == "/api/find":
@@ -1966,23 +2192,38 @@ class Handler(BaseHTTPRequestHandler):
             if not digits(one("id")):
                 raise Problem(400, "Unknown show")
             spend(4, ("match", int(one("id"))), 6 * 3600)
-            return self.json(200, match(int(one("id"))))   # t= is ignored: the titles come from AniList
+            # t= is ignored: the titles come from AniList. A show picked by hand stands in for the automatic match.
+            return self.json(200, with_pick(int(one("id")), match(int(one("id")))))
+        if path == "/api/skips":
+            if not digits(one("id")) or not digits(one("ep"), 6) or int(one("ep")) < 1:
+                raise Problem(400, "Unknown episode")
+            spend(1)   # the show (for its MyAnimeList id) and AniSkip: both usually already here
+            return self.json(200, {"skips": skips(int(one("id")), int(one("ep")))})
         if path == "/api/episodes":
             provider_for(one("url"), guest)   # refused before it counts against the visitor
             spend(2, ("episodes", one("url")), 600)
             return self.json(200, {"episodes": episodes(one("url"), guest)})
         if path == "/api/play":
             episode, dub = number(one("ep")), one("dub") == "1"
-            shown = provider_for(one("url"), guest)[0].group(0)[:200]   # refused before it counts against the visitor
+            pattern, _, provider = provider_for(one("url"), guest)   # refused before it counts against the visitor
+            shown = pattern.group(0)[:200]
             if guest:
                 guest_play_start(visitor)
-                try:
+            try:
+                if guest:
                     spend(4)
-                    found = streams(one("url"), episode, dub, guest)
-                finally:
+                found = streams(one("url"), episode, dub, guest)
+            except Problem as e:
+                if e.status == 504:
+                    count_play(provider, "timeout")
+                raise
+            except Exception:
+                count_play(provider, "error")
+                raise
+            finally:
+                if guest:
                     guest_play_end(visitor)
-            else:
-                found = streams(one("url"), episode, dub)
+            count_play(provider, "ok" if found else "none")
             if not found:
                 raise Problem(404, f"No {'dubbed ' if dub else ''}stream was found for episode {episode}.")
             log(f"[play] {shown} episode {episode}{' dub' if dub else ''}: {len(found)} source(s)")
@@ -2011,6 +2252,7 @@ class Handler(BaseHTTPRequestHandler):
             headers["Range"] = self.headers["Range"]
         try:
             with relay.stream("GET", target, headers=headers) as upstream:
+                count_relay(urlsplit(target).netloc.lower(), upstream.status_code < 400)
                 if upstream.status_code >= 400:
                     return self.send(502, "Media source unavailable", extra=MEDIA_CSP)
                 chunks = upstream.iter_bytes(64 * 1024)
@@ -2046,7 +2288,9 @@ class Handler(BaseHTTPRequestHandler):
                 except (httpx.HTTPError, OSError):
                     self.close_connection = True   # headers are out: all that is left is to hang up
                 return None
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as e:
+            if isinstance(e, httpx.HTTPError) and not self.answered:   # it never answered (a refused or dead host)
+                count_relay(urlsplit(target).netloc.lower(), False)
             return self.send(502, "Media source unavailable", extra=MEDIA_CSP)
 
 

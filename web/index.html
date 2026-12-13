@@ -387,6 +387,7 @@ body.playing .info { padding-top: 8px; }
 .epsfoot { display: flex; align-items: center; gap: 12px; }
 .epsfoot .note { flex: 1; padding: 10px 0 0; }
 .epsfoot .note:empty { display: none; }
+.epsfoot .linkbtn { margin: 8px 0 0 auto; }
 
 @media (min-width: 1000px) {
     /* Browsing: details on the left, episodes and related shows on the right. */
@@ -715,7 +716,7 @@ html.tv .rail { margin: -22px 0 -16px; padding: 22px var(--gr) 26px var(--gl); s
             <div class="grid" id="libGrid"></div>
             <div id="libMore"></div>
             <p class="note" id="libNote"></p>
-            <button class="linkbtn" id="clearHistory" type="button" hidden>Clear history on this device</button>
+            <button class="linkbtn" id="clearHistory" type="button" hidden>Clear watch history</button>
         </div>
     </section>
 
@@ -762,7 +763,7 @@ html.tv .rail { margin: -22px 0 -16px; padding: 22px var(--gr) 26px var(--gl); s
                 </div>
                 <div class="ranges" id="ranges" hidden></div>
                 <div id="eps"></div>
-                <div class="epsfoot"><p class="note" id="epNote"></p></div>
+                <div class="epsfoot"><p class="note" id="epNote"></p><button class="linkbtn" id="rematch" type="button" hidden>Not the right show?</button></div>
             </div></div>
             <div class="mainc pad inpad">
                 <div class="sec" id="pickBox" hidden><h2>Choose the right one</h2><div class="pick" id="pickList"></div></div>
@@ -795,8 +796,63 @@ function remember(show, change) {
     const all = {...library()}, key = keyOf(show), old = all[key] || {};
     all[key] = {seen: [], ...old, id: show.id || null, url: show.url || old.url || null, name: show.name, cover: show.cover || old.cover || '', banner: show.info?.banner || old.banner || '', ...change, updated: Date.now()};
     write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 80)));
+    queuePush(key);
 }
-function forget(key) { const all = {...library()}; delete all[key]; write(LIB, all); }
+function forget(key) { const all = {...library()}; delete all[key]; write(LIB, all); const g = read(GONE, {}); g[key] = Date.now(); write(GONE, g); queuePush(key); }
+
+// ---------- the same progress on every device ----------
+// The server keeps a copy of the library (the owner's, not a guest link's). This device sends what changed, at most
+// every 10 s and when the page is put away, and takes the server's copy of a show when it is newer than its own.
+// A show removed here is remembered as removed (GONE) for a while, so another device does not bring it back.
+const GONE = 'anime.gone', SYNC_KEY = /^(a:\d{1,9}|u:https?:\/\/[^\s\x00-\x1f\x7f]{1,400})$/;
+let syncWritable = false, syncAt = 0, syncLoad = null, pushTimer = 0;
+const pushKeys = new Set();
+function queuePush(key) { if (!SYNC_KEY.test(key)) return; pushKeys.add(key); if (syncWritable && !pushTimer) pushTimer = setTimeout(pushProgress, 10000); }
+function pushProgress(keepalive = false) {
+    clearTimeout(pushTimer); pushTimer = 0;
+    if (!syncWritable || !pushKeys.size) return;
+    const lib = library(), gone = read(GONE, {}), keys = [...pushKeys];
+    pushKeys.clear();
+    for (let i = 0; i < keys.length; i += 20) {
+        const entries = {};
+        for (const k of keys.slice(i, i + 20)) { if (lib[k]?.updated) entries[k] = lib[k]; else if (gone[k]) entries[k] = {gone: true, updated: gone[k]}; }
+        if (!Object.keys(entries).length) continue;
+        fetch('/api/progress', {method: 'POST', keepalive, headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify({entries})})
+            .then(r => { if (!r.ok && r.status !== 400) throw new Error(); })
+            .catch(() => { for (const k of Object.keys(entries)) pushKeys.add(k); if (!pushTimer) pushTimer = setTimeout(pushProgress, 60000); });
+    }
+}
+function pullProgress(force = false) {
+    if (syncLoad) return syncLoad;
+    if (!force && Date.now() - syncAt < 60_000) return Promise.resolve();
+    syncAt = Date.now();
+    return syncLoad = api('/api/progress').then(d => {
+        syncWritable = Boolean(d.writable);
+        const lib = {...library()}, gone = read(GONE, {}), theirs = d.entries || {};
+        let changed = false;
+        for (const [k, e] of Object.entries(theirs)) {
+            if (!e?.updated) continue;
+            const mine = Math.max(lib[k]?.updated || 0, gone[k] || 0);
+            if (e.updated > mine) {
+                if (e.gone) { if (lib[k]) { delete lib[k]; changed = true; } gone[k] = e.updated; }
+                else { lib[k] = e; delete gone[k]; changed = true; }
+            } else if (e.updated < mine) pushKeys.add(k);
+        }
+        for (const k of [...Object.keys(lib), ...Object.keys(gone)]) if (!theirs[k] && SYNC_KEY.test(k)) pushKeys.add(k);
+        const old = Date.now() - 90 * 86_400_000;
+        for (const k of Object.keys(gone)) if (gone[k] < old) { delete gone[k]; pushKeys.delete(k); }
+        write(GONE, gone);
+        if (changed) { write(LIB, Object.fromEntries(Object.entries(lib).sort((a, b) => b[1].updated - a[1].updated).slice(0, 80))); afterSync(); }
+        pushProgress();
+    }).catch(() => {}).finally(() => { syncLoad = null; });
+}
+function afterSync() {
+    if (currentView === 'home') drawHome(calendarData, homeSeason);
+    else if (currentView === 'library') showLibrary();
+    else if (currentView === 'show' && current?.episodes) drawEpisodes();
+}
+addEventListener('visibilitychange', () => { if (document.hidden) pushProgress(true); else pullProgress(); });
+addEventListener('pagehide', () => pushProgress(true));
 
 // A restart of the site (or of the sign-in gateway in front of it) takes a few seconds: reads wait it out
 // instead of failing. 502-504 and Cloudflare's 52x mean "not reachable right now", not a real answer.
@@ -1226,7 +1282,12 @@ function moreLib() {
 }
 new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'library') moreLib(); }, {rootMargin: '900px'}).observe($('#libMore'));
 $('#libTabs').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) nav('/library' + (b.dataset.s === 'CURRENT' ? '' : '?s=' + b.dataset.s.toLowerCase()), true); });
-$('#clearHistory').addEventListener('click', () => { if (confirm('Clear what you watched on this device? Your AniList lists are not touched.')) { write(LIB, {}); showLibrary(); } });
+$('#clearHistory').addEventListener('click', () => {
+    if (!confirm(syncWritable ? 'Clear your watch history on every device? Your AniList lists are not touched.' : 'Clear what you watched on this device? Your AniList lists are not touched.')) return;
+    const gone = read(GONE, {}), now = Date.now();
+    for (const k of Object.keys(library())) { gone[k] = now; if (SYNC_KEY.test(k)) pushKeys.add(k); }
+    write(GONE, gone); write(LIB, {}); pushProgress(); showLibrary();
+});
 
 // ---------- Search (top right) ----------
 let searchRun = 0, typing;
@@ -1366,9 +1427,21 @@ $('#pickList').addEventListener('click', e => {
     const b = e.target.closest('[data-url]');
     if (!b || !current) return;
     const c = current.candidates.find(x => x.url === b.dataset.url);
-    if (current.id) { const p = read(PICKS, {}); p[current.id] = c.url; write(PICKS, p); }
+    if (current.id) {
+        // Kept on the server for every device and guest link; on this PC without the write token, on this device only.
+        const p = read(PICKS, {}), id = current.id;
+        if (syncWritable) { delete p[id]; api('/api/pick', {id, url: c.url, name: c.name}).catch(err => toast(err.message)); }
+        else p[id] = c.url;
+        write(PICKS, p);
+    }
     $('#pickBox').hidden = true;
     useSource(c, current, null);
+});
+$('#rematch').addEventListener('click', () => {
+    if (!current?.candidates?.length) return;
+    drawPicks(); $('#pickBox').hidden = false;
+    $('#pickBox').scrollIntoView({behavior: 'smooth', block: 'start'});
+    $('#pickList button')?.focus({preventScroll: true});
 });
 
 async function openShow(spec, episode) {
@@ -1384,7 +1457,7 @@ async function openShow(spec, episode) {
     for (const id of ['eps', 'heroCover', 'banner', 'relRail', 'recRail']) blank($('#' + id));
     $('#pickBox').hidden = $('#relBox').hidden = $('#recBox').hidden = true; $('#epCount').textContent = '';
     $('#heroChips').innerHTML = ''; $('#heroDesc').textContent = ''; $('#heroGenres').textContent = ''; $('#heroFacts').innerHTML = ''; $('#dub').disabled = false;
-    $('#playMain').hidden = $('#playLatest').hidden = $('#actions').hidden = true; $('#ranges').hidden = true; blank($('#ranges'));
+    $('#playMain').hidden = $('#playLatest').hidden = $('#actions').hidden = true; $('#ranges').hidden = true; blank($('#ranges')); $('#rematch').hidden = true;
     drawHero();
     const show = current;
     if (!show.id) { await useSource({url: spec.url, name: current.name}, show, episode); return; }
@@ -1398,7 +1471,8 @@ async function openShow(spec, episode) {
         if (current !== show) return;
         show.candidates = found.candidates;
         const chosen = read(PICKS, {})[show.id];
-        const pick = found.candidates.find(c => c.url === chosen) || found.match;
+        const pick = found.picked ? found.match : found.candidates.find(c => c.url === chosen) || found.match;
+        $('#rematch').hidden = !found.candidates.length;
         if (!pick) {
             $('#epNote').textContent = found.candidates.length ? 'AnimDL has no exact match for this show. Pick the right one below.' : 'AnimDL could not find this show.';
             if (found.candidates.length) { drawPicks(); $('#pickBox').hidden = false; }
@@ -1439,9 +1513,27 @@ function stopPlayer() {
     $('#stageWrap').hidden = true;
     document.body.classList.remove('playing', 'theater', 'idle');
     if (current) { current.sources = null; current.episode = null; }
+    try { navigator.mediaSession.metadata = null; } catch {}
 }
 function cover(text, bad = false, busy = false) { veil.innerHTML = (busy ? '<div class="spin"></div>' : '') + `<div>${esc(text)}</div>`; veil.className = bad ? 'bad' : ''; veil.hidden = !text; }
-async function play(episode) {
+// The next episode's sources, asked for near the end of this one, so it starts at once (finding them can take a minute).
+let ahead = null;   // {key, url, ep, dub, at, load}
+function prefetchNext(show) {
+    const next = show.episodes?.[show.episodes.indexOf(show.episode) + 1];
+    if (next == null || (ahead && ahead.key === show.key && ahead.ep === next && ahead.dub === show.dub)) return;
+    const mine = {key: show.key, url: show.url, ep: next, dub: show.dub, at: Date.now()};
+    mine.load = api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(next)}&dub=${show.dub ? 1 : 0}`)
+        .catch(() => { if (ahead === mine) ahead = null; return null; });
+    ahead = mine;
+}
+function takeAhead(show, episode) {
+    const a = ahead;
+    ahead = null;   // used once: a source's addresses may not last
+    return a && a.key === show.key && a.url === show.url && a.ep === episode && a.dub === show.dub && Date.now() - a.at < 15 * 60_000 ? a.load : null;
+}
+// A source by name, to put the one that last played for this show first next time.
+const sourceName = s => s.label ? `${s.label}|${s.quality || ''}` : '';
+async function play(episode, fresh = false) {
     const show = current, run = ++playRun;
     clearTimeout(startTimer);
     show.episode = episode; show.sources = null; show.page = null;
@@ -1459,14 +1551,71 @@ async function play(episode) {
     if (window.TV?.on && !$('.playbar').contains(document.activeElement)) ($('#next').disabled ? $('#closePlayer') : $('#next')).focus({preventScroll: true});
     window.scrollTo({top: 0});
     try {
-        const d = await api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(episode)}&dub=${show.dub ? 1 : 0}`);
+        const early = fresh ? null : takeAhead(show, episode);
+        let d = early ? await early : null;
+        show.early = Boolean(d);
+        if (!d) d = await api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(episode)}&dub=${show.dub ? 1 : 0}`);
         if (run !== playRun) return;
-        show.sources = d.sources;
+        const liked = library()[show.key]?.src, sources = [...d.sources], at = liked ? sources.findIndex(s => sourceName(s) === liked) : -1;
+        if (at > 0) sources.unshift(...sources.splice(at, 1));
+        show.sources = sources;
         const saved = library()[show.key];
         remember(show, {ep: episode, dub: show.dub, ...(saved?.ep === episode ? {} : {time: 0, duration: 0})});
         drawActions();
         loadSource(0);
     } catch (e) { if (run === playRun) cover(e.message + (show.dub ? ' Try Sub.' : ''), true); }
+}
+// Lock screen, headset and notification controls (Media Session): set in this page and in the player's frame, since
+// browsers differ in which one they take while the frame plays.
+function mediaControls(show, video) {
+    const at = show.episodes?.indexOf(show.episode) ?? -1, art = coverAt(show.cover, 'large');
+    for (const w of [window, frame.contentWindow]) {
+        const ms = w?.navigator?.mediaSession;
+        if (!ms || !w.MediaMetadata) continue;
+        try { ms.metadata = new w.MediaMetadata({title: `Episode ${show.episode}`, artist: show.name, album: 'Anime', artwork: art ? [{src: art, sizes: '460x650'}] : []}); } catch {}
+        const on = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
+        on('play', () => video.play());
+        on('pause', () => video.pause());
+        on('seekbackward', e => { video.currentTime = Math.max(0, video.currentTime - (e.seekOffset || 10)); });
+        on('seekforward', e => { video.currentTime = Math.min(video.duration || Infinity, video.currentTime + (e.seekOffset || 10)); });
+        on('seekto', e => { if (Number.isFinite(e.seekTime)) video.currentTime = e.seekTime; });
+        on('previoustrack', at > 0 ? () => step(-1) : null);
+        on('nexttrack', at >= 0 && at < show.episodes.length - 1 ? () => step(1) : null);
+    }
+}
+function mediaPosition(video) {
+    if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+    for (const w of [window, frame.contentWindow])
+        try { w.navigator.mediaSession.setPositionState({duration: video.duration, position: Math.min(video.currentTime, video.duration), playbackRate: video.playbackRate || 1}); } catch {}
+}
+// "Skip intro" (ending, recap) from AniSkip's times, kept only when they were timed on a video of this length.
+// The button sits in the player's frame, so it is there in fullscreen too; on a TV, OK takes it (window.skipNow).
+const SKIP_LABEL = {op: 'Skip intro', 'mixed-op': 'Skip intro', ed: 'Skip ending', 'mixed-ed': 'Skip ending', recap: 'Skip recap'};
+function offerSkips(show, video, inner, run) {
+    if (!show.id || !Number.isInteger(show.episode) || show.episode < 1) return;
+    let list = null, offered = null;
+    api(`/api/skips?id=${show.id}&ep=${show.episode}`).then(d => { if (run === playRun) list = Array.isArray(d.skips) ? d.skips : []; }).catch(() => {});
+    // Shown and hidden by its style: the player's own "button { display: inline-flex }" would outrank the hidden attribute.
+    const btn = inner.createElement('button'), showBtn = on => { btn.style.display = on ? 'inline-flex' : 'none'; };
+    btn.type = 'button';
+    btn.style.cssText = 'display:none;position:absolute;right:24px;bottom:96px;z-index:5;width:auto;height:auto;padding:10px 20px;border-radius:999px;border:1px solid rgba(236,232,225,.45);background:rgba(27,26,24,.85);color:#ece8e1;font:600 15px/1.2 "Segoe UI",system-ui,sans-serif;cursor:pointer';
+    (inner.getElementById('player') || inner.body).append(btn);
+    const fits = s => !s.length || !Number.isFinite(video.duration) || Math.abs(s.length - video.duration) <= 20;
+    const jump = () => {
+        if (!offered) return false;
+        video.currentTime = Math.min(offered.end, (Number.isFinite(video.duration) ? video.duration : Infinity) - 0.5);
+        offered = null; showBtn(false);
+        return true;
+    };
+    btn.addEventListener('click', e => { e.stopPropagation(); jump(); });
+    try { frame.contentWindow.skipNow = () => Boolean(offered) && jump(); } catch {}
+    video.addEventListener('timeupdate', () => {
+        if (run !== playRun || !list?.length) return;
+        const t = video.currentTime, s = list.find(x => fits(x) && t >= x.start && t < x.end - 2) || null;
+        if (s === offered) return;
+        offered = s; showBtn(Boolean(s));
+        if (s) btn.textContent = (SKIP_LABEL[s.type] || 'Skip') + (window.TV?.on ? '  ·  OK' : '');
+    });
 }
 function loadSource(index, byHand = false) {
     const show = current, source = show.sources[index], run = ++playRun;
@@ -1482,6 +1631,7 @@ function loadSource(index, byHand = false) {
         if (run !== playRun) return;
         clearTimeout(startTimer);
         if (!byHand && index + 1 < show.sources.length) { toast('That source failed. Trying the next one…'); loadSource(index + 1); }
+        else if (!byHand && show.early) { show.early = false; play(show.episode, true); }   // fetched a while ago: ask again
         else cover(reason + (show.sources.length > 1 ? ' Tap “Source” to try another.' : ' Try again later, or the other audio.'), true);
     };
     frame.onload = () => {
@@ -1498,11 +1648,16 @@ function loadSource(index, byHand = false) {
         video.addEventListener('loadedmetadata', () => {
             started = true; clearTimeout(startTimer); cover('');
             if (resume > 10 && (!Number.isFinite(video.duration) || resume < video.duration - 45)) video.currentTime = resume;
+            if (sourceName(source) && library()[show.key]?.src !== sourceName(source)) remember(show, {src: sourceName(source)});
+            offerSkips(show, video, inner, run);
         }, {once: true});
+        mediaControls(show, video);
         video.addEventListener('timeupdate', () => {
             if (run !== playRun || !started || Math.abs(video.currentTime - lastSaved) < 5) return;
             lastSaved = video.currentTime;
             const change = {ep: show.episode, dub: show.dub, time: video.currentTime, duration: video.duration || 0};
+            if (video.duration > 60 && video.duration - video.currentTime < 180) prefetchNext(show);
+            mediaPosition(video);
             if (video.duration && video.currentTime > video.duration * 0.85) { change.seen = [...new Set([...(library()[show.key]?.seen || []), show.episode])]; tellAniList(show, show.episode); }
             remember(show, change);
         });
@@ -1622,6 +1777,7 @@ dragScroll($('#board'));
 dragScroll($('#libTabs'));
 if (!history.state) history.replaceState({y: 0, n: 0}, '');
 render();
+pullProgress(true);
 </script>
 <script>
 // Ctrl+click (Cmd+click on a Mac) on the page itself, not on a link, button, card or field: the next of the three

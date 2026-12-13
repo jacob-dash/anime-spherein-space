@@ -49,7 +49,7 @@ Fire TV wrapper app.
 
 **Browsing**
 
-- **Home**: Continue watching (from your AniList list and local progress), Airing today, and
+- **Home**: Continue watching (from your AniList list and your progress here), Airing today, and
   Popular this season, with wide banner slides.
 - **Calendar** of airing episodes, **Season** pages (Winter, Spring, Summer, Fall of any year from
   1961; the 50 most popular series and films), **Search**, and **My list** with the five AniList
@@ -72,6 +72,18 @@ Fire TV wrapper app.
   to the relayed copy at the same position.
 - **Progress to AniList**: passing 85 % of an episode moves your AniList progress up to it (never
   down); a finished show becomes Completed.
+- **The same progress on every device**: where you stopped, the episodes you watched and sub or dub
+  are kept on the server, so a show stopped on the phone resumes on the TV (per show, the newest copy
+  wins). A guest link keeps its progress on its own device.
+- **The next episode starts at once**: its sources are fetched in the last three minutes of the one
+  playing; if they no longer play, fresh ones are fetched.
+- **Skip intro, ending and recap** from [AniSkip](https://aniskip.com)'s times, shown only when they
+  were timed on a video of the same length. On a TV, OK takes it.
+- The source that last played for a show is tried first next time.
+- **Not the right show?** on the show page picks another AnimDL match; the choice is kept for every
+  device and guest link.
+- Lock screen, headset and notification controls (Media Session): play, pause, seek, previous and
+  next episode.
 
 **TVs**
 
@@ -94,7 +106,8 @@ flowchart LR
     D -->|PublicOnly client| P[Anime sources]
     S -->|/m/... relay<br/>PublicOnly client| C[Stream CDNs]
     V -.->|direct play:<br/>open-CORS segments| C
-    S --> DB[(PostgreSQL<br/>art cache, access list)]
+    S --> DB[(PostgreSQL<br/>art cache, access list,<br/>progress, picks)]
+    S -->|skip times| SK[AniSkip]
 ```
 
 1. **Catalogue.** Everything from AniList (calendar, search, show details, seasons, the owner's
@@ -239,9 +252,14 @@ lists 1 min).
 | GET | `/api/episodes?url=` | signed in | Episode numbers for an AnimDL show address. |
 | GET | `/api/play?url=&ep=[&dub=1]` | signed in | The episode's sources, with local addresses. |
 | POST | `/api/watched` | owner | `{"id": <AniList id>, "ep": <episode>}`: move AniList progress up. |
+| GET | `/api/skips?id=&ep=` | signed in | Opening, ending and recap times from AniSkip (empty when it has none or does not answer). |
+| GET | `/api/progress` | owner | Watch progress per show, and `writable` (guests: empty, not writable). |
+| POST | `/api/progress` | owner | `{"entries": {key: entry}}`, up to 20 shows; each is kept when newer than the copy here. |
+| POST | `/api/pick` | owner | `{"id", "url", "name"}`: use this AnimDL show for an AniList id (`"url": null` goes back to the automatic match). |
+| GET | `/api/stats` | owner | Since the start: extractions per provider (ok, none, timeout, error) and relay results per host. |
 
-Errors are `{"error": "..."}`; 429 and 503 carry `Retry-After`. `/api/match`, `/api/episodes` and
-`/api/play` refuse `HEAD` (405), because they do real work at the source.
+Errors are `{"error": "..."}`; 429 and 503 carry `Retry-After`. `/api/match`, `/api/episodes`,
+`/api/play` and `/api/skips` refuse `HEAD` (405), because they do real work at the source.
 
 </details>
 
@@ -302,20 +320,23 @@ Over a limit the answer is 429 with `Retry-After`. The owner is never counted.
 
 ## Data and storage
 
-With PostgreSQL configured, the data lives in two key-value tables (one row per key, a `jsonb`
+With PostgreSQL configured, the data lives in four key-value tables (one row per key, a `jsonb`
 value), created at start under an advisory lock:
 
 | Table | Key | Value |
 | --- | --- | --- |
 | `art` | AniList id | `[checked at, picture URL]` |
 | `settings` | `access` | `{"allowed_ids": [...]}` |
+| `progress` | `a:<AniList id>` or `u:<AnimDL address>` | Where the owner stopped in that show, or `{"gone": true}` for a removed one (the newest 300 are kept; removals for 90 days). |
+| `picks` | AniList id | `{"url", "name", "at"}`: the AnimDL show picked by hand. |
 
-Both have a fallback (the art cache works from fresh lookups only; the access list keeps its last
-copy), so a database outage never takes the site down. The connection layer, [`sphere_pg.py`](sphere_pg.py),
+The art cache, access list and picks have a fallback (the art cache works from fresh lookups only;
+the access list keeps its last copy; without picks the automatic match is used), and the pages keep
+their own copy of the progress, so a database outage never takes the site down. The connection layer, [`sphere_pg.py`](sphere_pg.py),
 is shared with other sites; change it in one place and copy it.
 
 Without a database (`SPHERE_PG=off`, or no URL configured), the same data lives in `art.json` and
-`access.json` in the data folder. `--import-legacy <dir>` moves those files into PostgreSQL: rows
+`access.json` in the data folder (and `progress.json`, `picks.json`). `--import-legacy <dir>` moves those files into PostgreSQL: rows
 changed in the database after the file was written are kept, every document is read back, and the
 file is renamed `*.before-postgres.json`. After that, the server refuses to fall back to JSON.
 
@@ -328,7 +349,7 @@ scripts gzipped once each).
 python -m unittest discover -s tests -v
 ```
 
-The 28 tests use throwaway stand-ins for the data folder, the gateway's key and config, and the
+The 38 tests use throwaway stand-ins for the data folder, the gateway's key and config, and the
 AniList proxy service, and touch no network and no database. Run them before a deploy: they cover
 who gets in, what a guest may do, what may be fetched, and the limits.
 
@@ -447,7 +468,7 @@ The owner can also download the current build from the site at `/tv.apk`.
 │   ├── build.sh          build and sign without Gradle
 │   ├── install.cmd       install over ADB, then turn ADB off
 │   └── AnimeTV.apk       prebuilt app, served at /tv.apk
-└── tests/test_server.py  28 tests, no network or database
+└── tests/test_server.py  38 tests, no network or database
 ```
 
 ## Troubleshooting
