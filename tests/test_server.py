@@ -9,6 +9,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -151,6 +152,17 @@ class Site(unittest.TestCase):
         self.assertIs(data["ok"], True)
         self.assertIn("db", data)
         self.assertEqual(set(data["build"]), {"commit", "dirty", "built_at", "source"})
+
+    def test_every_stylesheet_the_page_links_is_served(self):
+        # The page links its shared stylesheets: each must be a route, asked again on every load (no stale copy).
+        links = re.findall(r'<link rel="stylesheet" href="([^"]+)">', (ROOT / "web" / "index.html").read_text("utf-8"))
+        self.assertEqual(links, ["/sphere-ui.css", "/sphere-media.css"])
+        for path in links:
+            status, headers, body = self.ask(path, who="guest")
+            self.assertEqual(status, 200, path)
+            self.assertTrue(headers["Content-Type"].startswith("text/css"), path)
+            self.assertEqual(headers["Cache-Control"], "no-cache", path)
+            self.assertEqual(body, (ROOT / "web" / path.lstrip("/")).read_bytes(), path)
 
     def test_unknown_host_is_refused(self):
         self.assertEqual(self.ask("/healthz", host="evil.example")[0], 403)

@@ -178,7 +178,10 @@ OPEN = {   # served without a session
     "/manifest.json": (WEB / "manifest.json", "application/manifest+json"),
     "/icon.svg": (WEB / "icon.svg", "image/svg+xml"),
     "/tv.js": (WEB / "tv.js", "text/javascript"),
+    "/sphere-ui.css": (WEB / "sphere-ui.css", "text/css"),   # shared theme tokens (auth-spherein-space/clients)
+    "/sphere-media.css": (WEB / "sphere-media.css", "text/css"),   # browse UI shared with anime, manga and west
 }
+REVALIDATE = {"/tv.js", "/sphere-ui.css", "/sphere-media.css"}   # change with the page: always asked again (ETag), never stale
 MAX_SOURCES = 6
 MEDIA_IDLE = 6 * 3600      # a source nobody has touched for this long is forgotten
 MEDIA_KEPT = 60
@@ -2076,7 +2079,7 @@ class Handler(BaseHTTPRequestHandler):
             return html(message_page("Anime", "Sign in at spherein.space to search, follow the calendar and watch on this device.",
                                      "/.sphere/login", "Sign in with spherein.space"))
         if path in OPEN and method != "POST":
-            return self.file(*OPEN[path], *(("no-cache",) if path == "/tv.js" else ()))
+            return self.file(*OPEN[path], *(("no-cache",) if path in REVALIDATE else ()))
         if not user:
             if method == "POST":
                 self.body()
