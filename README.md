@@ -208,6 +208,17 @@ Command-line flags take their defaults from environment variables.
 
 </details>
 
+### Search by meaning
+
+The search box also finds shows by what they are about, and "More like this" goes on with the shows nearest in meaning
+after AniList's recommendations. `server.py --catalogue` fills table `catalog` from the last release of
+[anime-offline-database](https://github.com/manami-project/anime-offline-database) (ODbL 1.0: names, tags, pictures),
+adds the source manga's synopsis from [MangaDex](https://mangadex.org) where there is one, and makes the vectors
+(`sphere_search.py`: static word vectors from [potion-base-8M](https://huggingface.co/minishlab/potion-base-8M), MIT, in
+`search_model.bin`, plus BM25) in `search_vectors`, with the model's name and dimension. It needs the PostgreSQL
+extension `vector`; without it, or without a database, the site searches AniList by title only, as before. The dataset
+ended on 2026-07-04: newer shows are found by title only.
+
 ### The AniList service contract
 
 The server calls these routes on the AniList proxy service, with `Host` set as above. Answers that

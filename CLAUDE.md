@@ -29,6 +29,11 @@ data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's
 - Never edit `sphere_auth.py`, `sphere_kit.py` or `web/tv.js`: they are generated from the gateway repo's
   `clients/` and checked for drift. Change them there and sync. `.gitattributes` keeps every file byte for byte.
 - `sphere_pg.py` is the same file in manga, west and anime: change one, copy it to the other two.
+- `sphere_search.py` and `search_model.bin` (search by meaning) are the same files in manga and anime: change one, copy
+  it to the other. Its tables need the database extension `vector`; the site must keep working without it, so they are
+  never part of the migrations. Changing the model or how texts are made means a new `MODEL` name, then a
+  `server.py --catalogue` run.
+- AniList's terms forbid collecting its data: the search catalogue comes from anime-offline-database and MangaDex only.
 - Packages: edit `requirements.in`, then `pip-compile --generate-hashes`; the image installs `requirements.txt`
   with `--require-hashes`, and the animdl venv must get the same set.
 - Every outgoing fetch goes through `PublicOnly` (no private, loopback, link-local or tunnelled addresses); NewsMap

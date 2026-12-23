@@ -97,6 +97,64 @@ def assertion(sub=OWNER, amr=("hwk",), host=HOST, age=0, life=60):
     return f"v2.{payload}.{b64(KEY.sign(('v2.' + payload).encode()))}"
 
 
+class FakeSearch:
+    """The catalogue with three shows in it."""
+    shows = {5: {"title": "Five"}, 6: {"title": "Six", "adult": True}, 7: {"title": "Seven"}, 1: {"title": "Show"}}
+
+    def by_text(self, query, limit=20):
+        return [(i, 1.0) for i in self.shows]
+
+    def like(self, item_id, limit=20):
+        return [i for i in self.shows if i != item_id]
+
+    def cards(self, ids):
+        return {i: self.shows[i] for i in ids if i in self.shows}
+
+
+class Meaning(unittest.TestCase):
+    """Search by meaning and "More like this", with NewsMap and the catalogue replaced."""
+
+    def setUp(self):
+        self.kept, server.SEARCH = server.SEARCH, FakeSearch()
+        server.cache.data.clear()
+
+    def tearDown(self):
+        server.SEARCH = self.kept
+        server.cache.data.clear()
+
+    def test_name_first_then_meaning_and_no_adult_title(self):
+        self.assertEqual([m["id"] for m in server.find("show")], [1, 5, 7])
+
+    def test_a_description_puts_meaning_first(self):
+        self.assertEqual([m["id"] for m in server.find("five friends on a boat")], [5, 1, 7])
+
+    def test_more_like_this(self):
+        self.assertEqual([m["id"] for m in server.info(1)["recommended"]], [5, 7])
+
+    def test_more_like_this_has_one_show_of_a_series(self):
+        server.SEARCH.shows = {5: {"title": "Five Movie 02: Blue"}, 6: {"title": "Five"}, 7: {"title": "Show 2nd Season"}, 8: {"title": "Eight"}}
+        self.assertEqual([m["id"] for m in server.info(1)["recommended"]], [5, 8])
+
+    def test_as_before_without_a_catalogue(self):
+        server.SEARCH = self.kept   # no database in the tests
+        self.assertEqual([m["id"] for m in server.find("five friends on a boat")], [1])
+        self.assertEqual(server.info(1)["recommended"], [])
+
+    def test_a_catalogue_row(self):
+        entry = {"sources": ["https://anidb.net/anime/1", "https://anilist.co/anime/77"], "title": "Tabi 2nd Season", "type": "TV",
+                 "episodes": 12, "animeSeason": {"season": "FALL", "year": 2018}, "picture": "https://p.example/a.jpg",
+                 "thumbnail": "javascript:x", "score": {"arithmeticMean": 7.34}, "synonyms": ["\u65c5", "Journey Two"],
+                 "tags": ["drama", "travel", "japan", "camping"]}
+        got = server.catalogue_item(entry, {"tabi": "A long walk."}, 3)
+        self.assertEqual((got["id"], got["titles"], got["tags"], got["body"]),
+                         (77, ["Tabi 2nd Season", "Journey Two"], ["drama", "travel", "camping"], "A long walk."))
+        self.assertEqual(got["extra"], {"title": "Tabi 2nd Season", "format": "TV", "season": "Fall 2018", "episodes": 12, "score": 73,
+                                        "cover": "", "coverLarge": "https://p.example/a.jpg"})
+        self.assertIsNone(server.catalogue_item(entry, {}))   # few sites know it and there is no synopsis
+        self.assertIsNone(server.catalogue_item({**entry, "tags": [*entry["tags"], "hentai"]}, {"tabi": "x"}))
+        self.assertIsNone(server.catalogue_item({**entry, "sources": ["https://anidb.net/anime/1"]}, {"tabi": "x"}))
+
+
 class Site(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

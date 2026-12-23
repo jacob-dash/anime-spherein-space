@@ -40,6 +40,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import suppress
@@ -133,6 +134,7 @@ import httpx  # noqa: E402
 from sphere_auth import identity as sphere_identity  # noqa: E402
 from sphere_kit import build_info, health, write_atomic  # noqa: E402
 import sphere_pg  # noqa: E402
+import sphere_search  # noqa: E402
 
 sys.path.insert(0, str(ANIMDL))
 os.chdir(ANIMDL)   # AnimDL reads ./animdl_config.yml
@@ -214,6 +216,7 @@ art_kv = sphere_pg.KV(DB, "art", "art.json")
 settings = sphere_pg.KV(DB, "settings", "access.json")
 progress_kv = sphere_pg.KV(DB, "progress", "progress.json")
 picks_kv = sphere_pg.KV(DB, "picks", "picks.json")
+SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
 
 
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -567,8 +570,38 @@ def calendar():
     return remembered("calendar", 900, lambda: {"items": clean(newsmap("/api/anime/schedule")["items"]), "from": "newsmap"})
 
 
+def about(ids):
+    """Cards from the catalogue (sphere_search.py) for these AniList ids, in their order. Opening one asks AniList,
+    where info() still refuses an adult title."""
+    cards = SEARCH.cards(ids)
+    return clean([{"id": i, **cards[i]} for i in ids if i in cards])
+
+
 def find(q):
-    return remembered(("find", q.lower()), 900, lambda: clean(newsmap("/api/anime/search?" + urlencode({"q": q, "n": 20}))["results"]))
+    """Shows by name (AniList, through NewsMap) and by what they are about (the catalogue)."""
+    def make():
+        by_title = clean(newsmap("/api/anime/search?" + urlencode({"q": q, "n": 20}))["results"])
+        return sphere_search.blend(q, by_title, about([i for i, _ in SEARCH.by_text(q, 24)]))
+    return remembered(("find", q.lower()), 900, make)
+
+
+def series(title):
+    """A title without its season, part or film name: one key for a whole franchise."""
+    return simple(SEQUEL.sub("", title or "")) or title
+
+
+def more_like(anilist_id, shown, count):
+    """The `count` shows nearest in meaning, one of each series and none of a series already shown."""
+    seen = {series(m.get(k)) for m in shown for k in ("title", "romaji") if m.get(k)}
+    ids, out = {m.get("id") for m in shown} | {anilist_id}, []
+    for m in about([i for i in SEARCH.like(anilist_id, 100) if i not in ids]) if count > 0 else ():
+        if (key := series(m["title"])) not in seen:
+            seen.add(key)
+            out.append(m)
+    return out[:max(0, count)]
+
+
+MORE_LIKE_THIS = 20   # shows in the row: AniList's recommendations (up to 14), then the nearest in meaning
 
 
 def info(anilist_id):
@@ -580,6 +613,7 @@ def info(anilist_id):
         m.pop("relations", None)
         m["related"] = clean(m.get("related") or [])
         m["recommended"] = clean(m.get("recommended") or [])
+        m["recommended"] += more_like(anilist_id, [m, *m["related"], *m["recommended"]], MORE_LIKE_THIS - len(m["recommended"]))
         return m
     return remembered(("info", anilist_id), 3600, make)
 
@@ -2313,6 +2347,103 @@ def watch_for_stalls():
         time.sleep(5)
 
 
+# ------------------------------------------------- the search catalogue ----
+# What "find by meaning" knows: the shows of manami-project's anime-offline-database (ODbL 1.0; names, tags, picture)
+# that link to AniList, and for the ones made from a manga that manga's synopsis from MangaDex. AniList's terms forbid
+# collecting its data. The dataset ended with this release (2026-07-04), so shows newer than it are found by name only,
+# and one run of `server.py --catalogue` is enough until the texts or the model change.
+DATASET = "https://github.com/manami-project/anime-offline-database/releases/download/2026-27/anime-offline-database.jsonl"
+DATASET_SHA256 = "8a63189782176fe19e00eca275288ba855ce54d6cb4d7ae97ec71450f861b1aa"
+CATALOGUE_UA = {"User-Agent": "AnimeViewer/1.0 (personal viewer)", "Accept": "application/json"}
+ADULT_TAGS = {"hentai", "adult audience only", "18 restricted", "smut", "erotica", "plot with porn"}
+EMPTY_TAGS = {   # on nearly every show, or a copy of another tag: they would only crowd the text
+    "japanese production", "present", "place", "time", "earth", "asia", "japan", "new", "tropes", "plot continuity", "manga",
+    "anime", "original work", "heterosexual", "sci fi", "science-fiction", "sci-fi", "based on a manga", "episodic",
+    "ensemble cast", "full cgi", "cgi"}
+SEQUEL = re.compile(r"(?i)\s*(season|part|cour|2nd|3rd|\d+(st|nd|rd|th)|movie|ova|special|:).*$")
+
+
+def catalogue_item(x, synopses, position=0):
+    """One dataset entry as a catalogue row, or None: no AniList id, adult, or too little known about it."""
+    ids = [m.group(1) for s in x.get("sources") or [] if (m := re.fullmatch(r"https://anilist\.co/anime/(\d{1,9})", s))]
+    tags, score = x.get("tags") or [], (x.get("score") or {}).get("arithmeticMean")
+    names = [n for n in [x.get("title"), *(x.get("synonyms") or [])] if n]
+    if not ids or not names or not score or len(tags) < 4 or ADULT_TAGS & set(tags):
+        return None
+    keys = [k for n in names if len(k := simple(n)) > 3]
+    body = next((synopses[k] for k in keys if k in synopses), "") or synopses.get(simple(SEQUEL.sub("", names[0])), "")
+    if len(x["sources"]) < 5 and not body:   # few sites know it: mostly shorts and adverts
+        return None
+    season = x.get("animeSeason") or {}
+    when = " ".join(str(p) for p in ((season.get("season") or "").title().replace("Undefined", ""), season.get("year") or "") if p)
+    latin = [n for n in names if re.fullmatch(r"[\x20-\x7e\u2019\u00d7\u25b3\u2013\u2014]+", n)]
+    return {"id": int(ids[0]), "titles": (latin or names)[:12], "tags": [t for t in tags if t not in EMPTY_TAGS][:40], "body": body,
+            "position": position, "extra": {
+                "title": names[0], "format": x.get("type") if x.get("type") != "UNKNOWN" else "", "season": when,
+                "episodes": x.get("episodes") or None, "score": round(score * 10), "cover": _https(x.get("thumbnail")),
+                "coverLarge": _https(x.get("picture"))}}
+
+
+def manga_synopses(titles=10_000, rest=1.0, waits=(5, 30, 120)):
+    """{name: synopsis} of MangaDex's most followed safe and suggestive manga, a page of a hundred a second."""
+    found = {}
+    for offset in range(0, titles, 100):
+        for wait in (*waits, None):
+            r = None
+            try:
+                r = scrape.get("https://api.mangadex.org/manga", headers=CATALOGUE_UA, params={
+                    "limit": 100, "offset": offset, "order[followedCount]": "desc", "contentRating[]": ["safe", "suggestive"]})
+                r.raise_for_status()
+                break
+            except httpx.HTTPError as e:   # MangaDex now and then answers 400 to a page it gives a moment later
+                if wait is None:
+                    raise
+                log(f"[search] MangaDex page at {offset}: {r.status_code if r is not None else type(e).__name__}; again in {wait} s")
+                time.sleep(wait)
+        page = r.json().get("data") or []
+        for m in page:
+            text = sphere_search.mangadex_text(m.get("attributes") or {})
+            for name in text["titles"] if text["body"] else ():
+                found.setdefault(simple(name), text["body"][:1500])
+        if len(page) < 100:
+            break
+        time.sleep(rest)
+    return found
+
+
+def build_catalogue():
+    """Reads the dataset and makes the vectors that are missing (a run that was stopped goes on where it was)."""
+    if not DB.enabled or not DB.ready.wait(timeout=60):
+        raise SystemExit(f"no database ({DB.problem or 'not configured'})")
+    with sphere_pg.psycopg.connect(DB.direct_url, autocommit=True, connect_timeout=5, application_name="anime-catalogue") as c:
+        c.execute("set statement_timeout = '60s'")
+        if not c.execute("select pg_try_advisory_lock(%s, 2)", (DB.lock_id & 0x7FFFFFFF,)).fetchone()[0]:
+            raise SystemExit("another catalogue run is going on")
+        if not SEARCH.setup(c):
+            raise SystemExit("the database has no extension vector (the Database resource in the k8s kit)")
+        synopses, items, digest = manga_synopses(), {}, hashlib.sha256()
+        with scrape.stream("GET", DATASET, headers=CATALOGUE_UA, timeout=60) as r, tempfile.TemporaryFile() as file:
+            r.raise_for_status()
+            for piece in r.iter_bytes(1 << 20):
+                digest.update(piece)
+                file.write(piece)
+            if digest.hexdigest() != DATASET_SHA256:
+                raise SystemExit("the dataset is not the file this was written for")
+            file.seek(0)
+            for n, line in enumerate(file):
+                if n and (item := catalogue_item(json.loads(line), synopses, n)):
+                    items.setdefault(item["id"], item)
+        rows = list(items.values())
+        for at in range(0, len(rows), 200):
+            with c.transaction():
+                SEARCH.store(c, rows[at:at + 200])
+            time.sleep(0.1)
+        done = {"vectors": SEARCH.build(c), "titles": c.execute("select count(*) from search_vectors").fetchone()[0],
+                "synopses": sum(bool(i["body"]) for i in rows)}
+    log(f"[search] catalogue: {json.dumps(done)}")
+    return done
+
+
 def main():
     parser = argparse.ArgumentParser(description="AnimDL in a phone browser.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("ANIMEVIEWER_PORT") or 8796))
@@ -2324,7 +2455,12 @@ def main():
                         help="address to listen on (0.0.0.0 in the cluster)")
     parser.add_argument("--import-legacy", metavar="DIR",
                         help="import art.json and access.json from DIR into PostgreSQL (idempotent), then exit")
+    parser.add_argument("--catalogue", action="store_true",
+                        help="read the search catalogue and make its vectors, then exit (resumes)")
     args = parser.parse_args()
+    if args.catalogue:
+        build_catalogue()
+        return
     if args.import_legacy:
         shape = lambda name, data: {"access": data} if name == "access.json" else data  # noqa: E731
         print(json.dumps(sphere_pg.import_legacy(DB, {"art.json": art_kv, "access.json": settings}, args.import_legacy, log, shape)))
