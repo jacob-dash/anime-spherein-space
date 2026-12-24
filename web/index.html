@@ -747,19 +747,24 @@ addEventListener('visibilitychange', () => { if (document.hidden) pushProgress(t
 addEventListener('pagehide', () => pushProgress(true));
 
 // A restart of the site (or of the sign-in gateway in front of it) takes a few seconds: reads wait it out
-// instead of failing. 502-504 and Cloudflare's 52x mean "not reachable right now", not a real answer.
+// instead of failing. 502-504 and Cloudflare's 52x mean "not reachable right now", unless the site itself said so
+// (X-Answered-By): its 502 and 504 are about a source and final, its 503 passes in a moment. Asking again goes on
+// for RETRY_FOR at most, so a request that hangs is not repeated for minutes.
+const RETRY_FOR = 25_000;
 const UNREACHABLE = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
 const pause = ms => new Promise(r => setTimeout(r, ms));
 async function api(path, body) {
     const opts = body === undefined ? {headers: {Accept: 'application/json'}}
         : {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+    const began = Date.now(), own = () => Boolean(r?.headers.get('X-Answered-By'));
     let r;
     for (const wait of body === undefined ? [1000, 2000, 4000, 8000, 0] : [0]) {
         try { r = await fetch(path, opts); } catch (e) { r = null; if (!wait) throw new Error('The site is not reachable right now. Try again in a moment.'); }
-        if (r && !UNREACHABLE.has(r.status)) break;
+        if (r && (!UNREACHABLE.has(r.status) || (own() && r.status !== 503))) break;
+        if (Date.now() - began > RETRY_FOR) break;
         if (wait) await pause(wait);
     }
-    if (!r || UNREACHABLE.has(r.status)) throw new Error('The site is restarting. Try again in a moment.');
+    if (!r || (UNREACHABLE.has(r.status) && !own())) throw new Error('The site is restarting. Try again in a moment.');
     if (r.status === 401 && body === undefined) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); throw new Error('Sign in first'); }
     let data = {}; try { data = await r.json(); } catch {}
     if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');

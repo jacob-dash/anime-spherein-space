@@ -188,11 +188,14 @@ REVALIDATE = {"/tv.js", "/sphere-ui.css", "/sphere-media.css"}   # change with t
 MAX_SOURCES = 6
 MEDIA_IDLE = 6 * 3600      # a source nobody has touched for this long is forgotten
 MEDIA_KEPT = 60
+MEDIA_STORED = 86400       # in the database a day: a restart, or a copy of the server beside this one, can go on with it
+MEDIA_ROWS = 400           # and no more than this many
 HEADERS = {
     "X-Robots-Tag": "noindex, nofollow",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "SAMEORIGIN",
+    "X-Answered-By": "anime",   # this server's own answer, a 502 or 504 included; one made in front of it has none
 }
 
 
