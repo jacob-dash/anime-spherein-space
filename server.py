@@ -132,6 +132,7 @@ if not (_console(sys.stdout) and _console(sys.stderr)) and not os.environ.get("S
 import httpcore  # noqa: E402
 import httpx  # noqa: E402
 from sphere_auth import identity as sphere_identity  # noqa: E402
+from sphere_errors import Errors  # noqa: E402
 from sphere_kit import build_info, health, write_atomic  # noqa: E402
 import sphere_pg  # noqa: E402
 import sphere_search  # noqa: E402
@@ -217,6 +218,23 @@ settings = sphere_pg.KV(DB, "settings", "access.json")
 progress_kv = sphere_pg.KV(DB, "progress", "progress.json")
 picks_kv = sphere_pg.KV(DB, "picks", "picks.json")
 SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
+
+
+def _record_error(sql, params):
+    if not DB.ready.is_set():
+        raise ConnectionError("not ready")
+    with DB.pool.connection(timeout=3) as c:
+        c.execute(sql, params or None)
+
+
+# Unhandled errors and 500s, one row per distinct problem in the table sphere_errors (sphere_errors.py).
+# No messages: the scrapers' errors can name the show somebody watches.
+ERRORS = Errors("anime", _record_error if DB.pool else None, build=build_info(ROOT).get("commit"), root=ROOT,
+                messages=False, spool=STATE / "errors.spool")
+ERROR_ROUTES = {f"/api/{name}" for name in (
+    "art", "calendar", "episodes", "find", "info", "lists", "match", "me", "pick", "play", "progress", "season",
+    "skips", "stats", "watched", "watching")} | {"/", "/login", "/healthz", "/csp-report", "/player.html"}
+AWAY = (httpx.TransportError, httpx.HTTPStatusError, OSError, FutureTimeout)   # a source that is away, not a bug here
 
 
 CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -1890,6 +1908,7 @@ class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             return   # a phone that went away mid-request: nothing to report
+        ERRORS.report(sys.exc_info()[1])
         super().handle_error(request, client_address)
 
 
@@ -2051,6 +2070,10 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as e:   # a scraper that broke, a source that went away
             log(f"[error] {self.path.split('?')[0][:120]}: {type(e).__name__}: {CONTROL.sub(' ', str(e))[:200]}")
+            if not isinstance(e, AWAY):
+                path = self.path.split("?")[0]
+                path = "/m/:media" if path.startswith("/m/") else path if path in ERROR_ROUTES else "/other"
+                ERRORS.report(e, self.command, path, self.headers.get("traceparent"))
             if self.answered:   # part of an answer is out: a second one would be read as its body
                 self.close_connection = True
                 return
@@ -2473,6 +2496,7 @@ def main():
     server.hosts = {server.hostname, f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
     server.gate = Gate()
     server.local_token = local_token()
+    ERRORS.install().start()
     threading.Thread(target=watch_for_stalls, name="stall-watch", daemon=True).start()
     log(f"AnimeViewer on http://{args.bind}:{args.port} for https://{server.hostname} (AnimDL in {ANIMDL}, loaded when first used)")
     try:

@@ -9,7 +9,7 @@ COPY requirements.txt ./
 # and a tampered or re-uploaded file is refused.
 RUN pip install --require-hashes -r requirements.txt && rm -rf /root/.cache
 COPY animdl-src /opt/animdl/animdl
-COPY server.py sphere_auth.py sphere_kit.py sphere_pg.py sphere_search.py search_model.bin ./
+COPY server.py sphere_auth.py sphere_errors.py sphere_kit.py sphere_pg.py sphere_search.py search_model.bin ./
 COPY web ./web
 COPY firetv/AnimeTV.apk ./firetv/AnimeTV.apk
 RUN python -m compileall -q /app /opt/animdl

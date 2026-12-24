@@ -23,10 +23,12 @@ data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's
 - Roll back to the Windows copy: `scripts/cutover-anime.ps1 -Rollback` in the same kit (it moves the parked on-flag
   back).
 - `/healthz` is always 200 with `{"ok", "db", "build"}`: a database outage must not fail the probe.
+- Unhandled errors, and requests that failed for another reason than the network (answered 502), are recorded in the
+  table `sphere_errors` (`ERRORS` in `server.py`; a new `/api` path goes in `ERROR_ROUTES`). Test: `SPHERE_TEST_DATABASE_URL=<throwaway db> python tests/errors_db.py`.
 
 ## Never
 
-- Never edit `sphere_auth.py`, `sphere_kit.py` or `web/tv.js`: they are generated from the gateway repo's
+- Never edit `sphere_auth.py`, `sphere_errors.py`, `sphere_kit.py` or `web/tv.js`: they are generated from the gateway repo's
   `clients/` and checked for drift. Change them there and sync. `.gitattributes` keeps every file byte for byte.
 - `sphere_pg.py` is the same file in manga, west and anime: change one, copy it to the other two.
 - `sphere_search.py` and `search_model.bin` (search by meaning) are the same files in manga and anime: change one, copy
