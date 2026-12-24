@@ -42,6 +42,19 @@
        {"do": "play", "unit": "2", "t": 900, "d": 2400, "at": 10000, "sid": "phone", "n": 1},
        {"do": "seen", "units": ["1", "2"], "at": 20000}],
      "expect": {"watched": ["1", "2"], "place": {}, "up": "3"}},
+    {"name": "a place from before the mark is gone, also when it arrives after it and the mark is taken off again",
+     "events": [
+       {"do": "play", "unit": "1", "t": 900, "d": 2400, "at": 10000, "sid": "phone", "n": 1},
+       {"do": "seen", "units": ["1"], "at": 20000},
+       {"do": "unseen", "units": ["1"], "at": 30000}],
+     "any_order": true,
+     "expect": {"watched": [], "place": {}, "up": "1"}},
+    {"name": "watching again: the report arrives after the unit was opened once more",
+     "events": [
+       {"do": "seen", "units": ["1", "2", "3", "4", "5"], "at": 10000},
+       {"do": "open", "unit": "1", "at": 40000, "sid": "tv2", "n": 1},
+       {"do": "play", "unit": "1", "t": 900, "d": 2400, "at": 30000, "sid": "tv", "n": 2}],
+     "expect": {"watched": ["1", "2", "3", "4", "5"], "place": {"1": 900}, "up": "1"}},
     {"name": "watched on two devices: both count",
      "events": [
        {"do": "play", "unit": "1", "t": 2300, "d": 2400, "at": 10000, "sid": "phone", "n": 1},

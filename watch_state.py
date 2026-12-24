@@ -87,6 +87,7 @@ def apply(doc, e):
                     doc["unseen"][unit] = max(at, doc["unseen"].get(unit, 0))
                 continue
             _mark(doc, unit, at)
+        for unit in e["units"]:   # either way a place from before does not count any more
             p = doc["pos"].get(unit)
             if p and p["at"] <= at:
                 p["t"] = 0
@@ -106,11 +107,13 @@ def apply(doc, e):
     if do == "play":
         old = doc["pos"].get(unit)
         fresh, end = _newer(old, e), finished(e["t"], e["d"], e.get("ended"))
+        past = at <= max(doc["seen"].get(unit, 0), doc["unseen"].get(unit, 0))   # marked by hand since
         if fresh:
-            doc["pos"][unit] = {"t": 0 if end else e["t"], "d": e["d"] or (old or {}).get("d", 0), **_stamp(e)}
+            doc["pos"][unit] = {"t": 0 if end or past else e["t"], "d": e["d"] or (old or {}).get("d", 0), **_stamp(e)}
         if end:   # even a late one: it was watched
             _mark(doc, unit, at)
-        elif fresh and latest and done(doc, unit) and e["t"] > AGAIN_AFTER and doc["last"]["since"] > doc["seen"][unit]:
+        elif (fresh and not past and doc["last"]["unit"] == unit and done(doc, unit) and e["t"] > AGAIN_AFTER
+              and (doc["last"]["since"] if latest or sitting else at) > doc["seen"][unit]):
             doc["again"] = at
         if len(doc["pos"]) > KEEP_PLACES:
             for k in sorted(doc["pos"], key=lambda k: (doc["pos"][k]["t"] > 0, doc["pos"][k]["at"]))[:-KEEP_PLACES]:
@@ -172,9 +175,11 @@ def adopt_old(doc, old, wrote=None):
     # The old version moved to an episode that was only ticked; a finished one also has t 0 but keeps its length.
     ticked = unit in fresh and not t and not d
     if unit is not None and moved and not ticked:
-        apply(doc, {"do": "open", "unit": unit, "at": at})
+        apply(doc, {"do": "open", "unit": unit, "at": at - 1})
         if t:
-            apply(doc, {"do": "play", "unit": unit, "t": t, "d": d, "at": at + 1})
+            again = doc["again"]
+            apply(doc, {"do": "play", "unit": unit, "t": t, "d": d, "at": at})
+            doc["again"] = again and doc["again"]   # it had no rounds, and went on offering the next new one
         elif d:
             doc["pos"].setdefault(unit, {"t": 0, "d": d, "at": at})
     doc["at"] = max(doc["at"], at if old.get("at") else 0)
