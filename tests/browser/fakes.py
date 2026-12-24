@@ -75,7 +75,12 @@ class World:
         with self.lock:
             self.seen.clear()
             self.most = 0
+            self.horizon = None   # seconds: video from there on is held back, so that the player cannot have it already
             self.ways = {name: {"master": "ok", "piece": "ok", "wait": 0.0, "piece_wait": 0.0} for name in CDNS}
+
+    def reset_seen(self):
+        with self.lock:
+            self.seen.clear()
 
     def close(self):
         self.released.set()
@@ -139,6 +144,9 @@ class World:
                     world.most = max(world.most, world.busy)
                 try:
                     released = world.released
+                    while (kind == "piece" and world.horizon is not None and int(file[3:6]) * PIECE >= world.horizon
+                           and not released.is_set()):
+                        time.sleep(0.05)
                     if way[kind] == "hang":
                         released.wait(60)
                         self.close_connection = True

@@ -2001,6 +2001,8 @@ html.tv #player.tvlift .libassjs-canvas, html.tv #player.tvopts .libassjs-canvas
         opts(); show();
         return true;
     };
+    // Pressed in here, tv.js takes the focus off the button before it asks the page: so it is asked first.
+    addEventListener('tv-back', event => { if (window.tvLetGo()) event.preventDefault(); });
     document.addEventListener('keydown', event => {
         rest();
         if (focused() || menuOpen()) { wake(); return; }   // in the buttons or a menu: tv.js moves between them

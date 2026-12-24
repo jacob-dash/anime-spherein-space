@@ -529,7 +529,7 @@ class Site(unittest.TestCase):
         self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
 
     def test_a_guests_searches_leave_room_for_the_owner(self):
-        self.hunting([(0, {"name": "a", "rank": 0}), (3, {"name": "b", "rank": 1})])
+        self.hunting([(0, {"name": "a", "rank": 0}), (8, {"name": "b", "rank": 1})])
         play = lambda who, ip: self.ask("/api/play?url=https://x.example/watch/a&ep=1", who=who, headers={"X-Real-IP": ip})[0]   # noqa: E731
         server.guest_plays.clear()
         try:

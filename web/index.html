@@ -1556,7 +1556,7 @@ let ahead = null;   // {key, url, ep, dub, at, load}
 function askAhead(show, ep) {
     if (ahead && ahead.key === show.key && ahead.url === show.url && ahead.ep === ep && ahead.dub === show.dub) return;
     const mine = {key: show.key, url: show.url, ep, dub: show.dub, at: Date.now()};
-    mine.load = askSources(show, ep).catch(() => { if (ahead === mine) ahead = null; return null; });
+    mine.load = askSources(show, ep).catch(() => null);   // not again and again: it is asked for anew when it is to be played
     ahead = mine;
 }
 function prefetchNext(show) {
@@ -1730,6 +1730,8 @@ async function sourceFailed(mine, reason, slow = false) {
     if (slow) show.slow = (show.slow || 0) + 1;
     clearTimeout(startTimer);
     const began = mine.started, at = began ? video?.currentTime || mine.at : mine.at, hold = began ? Boolean(video?.paused) : mine.hold;
+    // Where it was meant to go on: kept, also when no source plays from there.
+    if (began && show.sitting.opened && Math.abs(at - mine.lastSaved) >= 5 && !finished(at, video.duration || 0)) notePlay(show, show.sitting, at, video.duration || 0);
     mine.started = false;   // whatever its video still does is not progress
     if (navigator.onLine === false) {   // not the source's fault: go on when the connection is back
         cover('No connection. This goes on when it is back.', true);

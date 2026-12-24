@@ -179,6 +179,10 @@ class Browser(unittest.TestCase):
                 self.fail(f"not saved: {e}")
             time.sleep(0.1)
 
+    def served(self):
+        """The CDN whose video is playing (others may just have been checked)."""
+        return [name for _, _, name, path in self.world.asked("cdn") if path.endswith(".ts")][-1]
+
     def frame(self, page=None):
         return (page or self.page).frame_locator("#frame")
 
@@ -228,15 +232,15 @@ class Bugs(Browser):
         self.open()
         self.pick(1)
         self.playing(1)
-        self.seek(20)
-        self.playing(1, 25.5)
+        self.seek(40)
+        self.playing(1, 45.5)
         self.page.click("#closePlayer")
         self.put_away()
-        self.saved(lambda e: e["time"] > 24)
+        self.saved(lambda e: e["time"] > 44)
         tv = self.another_device()
         self.open(page=tv)
         self.pick(1, tv)
-        self.assertGreater(self.playing(1, page=tv)["t"], 20)
+        self.assertGreater(self.playing(1, page=tv)["t"], 40)
         self.seek(70, tv)
         self.playing(1, 75.5, page=tv)
         self.put_away(tv)
@@ -248,12 +252,14 @@ class Bugs(Browser):
         self.assertGreater(self.entry()["time"], 70)
 
     def test_a_source_that_dies_mid_episode_is_replaced_at_the_same_place(self):
+        self.world.horizon = 40                                 # the player buffers minutes ahead if it can
         self.open()
         self.pick(1)
         self.playing(1)
         first = self.page.evaluate("current.sourceIndex")
-        served = self.world.asked("cdn")[-1][2]
+        served = self.served()
         self.world.ways[served]["piece"] = self.world.ways[served]["master"] = 403
+        self.world.horizon = None
         self.seek(80)
         s = self.until(lambda s: s["t"] > 80.5 and not s["paused"] and not s["veil"], 60, why="another source goes on")
         self.assertLess(s["t"], 95)
@@ -306,27 +312,33 @@ class Playing(Browser):
         self.assertLess(time.time() - began, 8)
 
     def test_a_source_that_hangs_mid_episode_is_given_up(self):
+        self.world.horizon = 40                                 # the player buffers minutes ahead if it can
         self.open()
         self.pick(1)
         self.playing(1)
-        served = self.world.asked("cdn")[-1][2]
+        served = self.served()
         self.world.ways[served]["piece"] = "hang"
+        self.world.horizon = None
         self.seek(80)
         s = self.until(lambda s: s["t"] > 80.5 and not s["veil"], 45, why="another source goes on")
         self.assertLess(s["t"], 95)
 
     def test_all_sources_run_out_and_new_ones_are_asked_for_once(self):
+        self.world.horizon = 40                                 # the player buffers minutes ahead if it can
         self.open()
         self.pick(1)
         self.playing(1)
         self.page.evaluate("current.rest")
         for way in self.world.ways.values():
             way["piece"] = way["master"] = 403
-        asked = len(self.world.asked("page"))
+        self.world.reset_seen()
+        self.world.horizon = None
         self.seek(80)
         s = self.until(lambda s: s["veil"] and "source" not in s["veil"].lower().replace("tap “source”", "") and "Getting" not in s["veil"]
                        and "Loading" not in s["veil"], 60, why="it says so")
-        self.assertEqual(len(self.world.asked("page")), asked + 1)
+        pages = [episode for _, _, episode in self.world.asked("page")]
+        self.assertEqual(pages.count(1), 1)
+        self.assertLessEqual(pages.count(2), 1)                  # the next episode, asked for ahead: not once per source
         self.assertNotIn("restarting", s["veil"])
         for way in self.world.ways.values():
             way["piece"] = way["master"] = "ok"
@@ -334,11 +346,13 @@ class Playing(Browser):
         self.assertGreater(self.playing(1, 70)["t"], 70)         # and the place was not lost
 
     def test_a_restart_of_the_site_does_not_stop_the_episode(self):
+        self.world.horizon = 40                                 # the player buffers minutes ahead if it can
         self.open()
         self.pick(1)
         self.playing(1)
         first = self.page.evaluate("current.sourceIndex")
         self.site.stop()
+        self.world.horizon = None
         self.seek(90)                                           # nothing of it is here yet
         self.page.wait_for_timeout(1500)
         self.site.start()
@@ -378,14 +392,15 @@ class Devices(Browser):
 
     def test_a_report_that_could_not_be_sent_goes_out_at_the_next_visit(self):
         self.open()
-        self.page.route("**/api/progress", lambda r: r.abort() if r.request.method == "POST" else r.continue_())
+        # Refused in the page itself: a request made while it closes passes Playwright's routes by.
+        self.page.evaluate("""() => { const real = window.fetch;
+            window.fetch = (u, o) => o?.method === 'POST' && String(u) === '/api/progress' ? Promise.reject(new TypeError('offline')) : real(u, o); }""")
         self.pick(2)
         self.playing(2)
         self.seek(40)
         self.playing(2, 45.5)
         self.page.goto("about:blank")
-        self.assertEqual(self.entry().get("ep"), None)
-        self.page.unroute("**/api/progress")
+        self.assertTrue(self.entry()["gone"] if self.entry() else True)
         self.open("/")
         e = self.saved(lambda e: e["ep"] == 2)
         self.assertGreater(e["time"], 44)
@@ -395,11 +410,11 @@ class Devices(Browser):
         self.open()
         self.pick(1)
         self.playing(1)
-        self.seek(10)
-        self.playing(1, 15.5)
+        self.seek(35)
+        self.playing(1, 40.5)
         self.page.evaluate(VIDEO + ".pause()")
         self.put_away()
-        self.saved(lambda e: e["time"] > 14)
+        self.saved(lambda e: e["time"] > 39)
         self.site.ask("/api/progress", {"events": [{"key": "a:1", "do": "play", "ep": 1, "t": 80, "d": 120, "sid": "other", "n": 1, "age": 0}]})
         self.page.evaluate("pullProgress(0)")
         s = self.until(lambda s: s["t"] > 79)
@@ -410,17 +425,17 @@ class Devices(Browser):
         self.open()
         self.pick(1)
         self.playing(1)
-        self.seek(10)
-        self.playing(1, 15.5)
+        self.seek(35)
+        self.playing(1, 40.5)
         self.page.click("#closePlayer")
         self.page.evaluate("sendOut()")
-        self.saved(lambda e: e["time"] > 14)
+        self.saved(lambda e: e["time"] > 39)
         self.site.ask("/api/progress", {"events": [{"key": "a:1", "do": "play", "ep": 1, "t": 80, "d": 120, "sid": "other", "n": 1, "age": 0}]})
         # Slow only for the answer (in the page, so that nothing else waits for it).
         self.page.evaluate("""() => { const real = window.fetch;
             window.fetch = (u, o) => String(u).startsWith('/api/progress') && !o?.method ? new Promise(r => setTimeout(r, 6000)).then(() => real(u, o)) : real(u, o); }""")
         self.pick(1)
-        self.assertLess(self.playing(1)["t"], 30)
+        self.assertLess(self.playing(1)["t"], 50)
         self.until(lambda s: s["t"] > 79, 12, why="it goes to the newer place")
         self.page.evaluate("sendOut()")
         self.page.wait_for_timeout(500)
@@ -518,11 +533,13 @@ class Remote(Browser):
         wait_for(self.page, "document.querySelector('#stageWrap').hidden")
 
     def test_the_remote_still_works_after_a_source_changed_by_itself(self):
+        self.world.horizon = 40                                 # the player buffers minutes ahead if it can
         self.open()
         self.pick(1)
         self.playing(1)
-        served = self.world.asked("cdn")[-1][2]
+        served = self.served()
         self.world.ways[served]["piece"] = self.world.ways[served]["master"] = 403
+        self.world.horizon = None
         self.seek(80)
         self.until(lambda s: s["t"] > 80.5 and not s["veil"] and not s["paused"], 60)
         self.assertTrue(self.in_player())
