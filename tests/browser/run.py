@@ -37,6 +37,17 @@ STATE = f"""() => {{ try {{ const v = {VIDEO}; return {{t: v.currentTime, paused
     says: v.ownerDocument.querySelector('#status').textContent, veil: veil.hidden ? '' : veil.textContent}}; }} catch (e) {{ return {{t: 0, ep: current?.episode, veil: veil.hidden ? '' : veil.textContent}}; }} }}"""
 
 
+def wait_for(page, expression, seconds=30, every=50):
+    """What the expression gives once it is true. Not Playwright's wait_for_function: that evaluates text inside the
+    page, which the site's Content-Security-Policy rightly refuses."""
+    end = time.time() + seconds
+    while not (value := page.evaluate(expression)):
+        if time.time() > end:
+            raise AssertionError(f"not true after {seconds} s: {expression}")
+        page.wait_for_timeout(every)
+    return value
+
+
 class Site:
     """server.py in its own process, on a port and data folder that stay the same when it is started again."""
 
@@ -208,7 +219,7 @@ class Bugs(Browser):
         self.page.mouse.move(400, 300)
         self.frame().locator("#fullscreen").click()
         full = "Boolean(document.querySelector('#frame').contentDocument.fullscreenElement)"
-        self.page.wait_for_function(full)
+        wait_for(self.page, full)
         self.seek(fakes.SECONDS - 1.5)
         self.playing(2)
         self.assertTrue(self.page.evaluate(full), "still fullscreen on the next episode")
@@ -273,7 +284,7 @@ class Playing(Browser):
         self.playing(1)
         self.seek(100)
         self.playing(1, 100.2)
-        self.page.wait_for_function("ahead && ahead.ep === 2")
+        wait_for(self.page, "ahead && ahead.ep === 2")
         self.world.reset()
         self.page.evaluate(f"() => {{ {VIDEO}.playbackRate = {VIDEO}.defaultPlaybackRate = 1.5; {VIDEO}.volume = 0.4; }}")
         self.seek(fakes.SECONDS - 1)
@@ -341,7 +352,7 @@ class Playing(Browser):
         self.playing(1)
         shown = """() => { const d = document.querySelector('#frame').contentDocument, c = d.querySelector('#captions');
             return c.options[c.selectedIndex].textContent; }"""
-        self.page.wait_for_function(f"({shown})().startsWith('English')")
+        wait_for(self.page, f"({shown})().startsWith('English')")
         self.page.evaluate("""() => { const c = document.querySelector('#frame').contentDocument.querySelector('#captions');
             c.value = 'off'; c.dispatchEvent(new Event('change')); }""")
         self.page.click("#next")
@@ -378,7 +389,7 @@ class Devices(Browser):
         self.open("/")
         e = self.saved(lambda e: e["ep"] == 2)
         self.assertGreater(e["time"], 44)
-        self.page.wait_for_function("outAll().length === 0")
+        wait_for(self.page, "outAll().length === 0")
 
     def test_a_paused_page_follows_the_other_device(self):
         self.open()
@@ -394,6 +405,27 @@ class Devices(Browser):
         s = self.until(lambda s: s["t"] > 79)
         self.assertTrue(s["paused"])
 
+    def test_a_late_answer_from_the_server_does_not_cost_the_place(self):
+        """The page does not know that another device went on, and hears it only after the picture has started."""
+        self.open()
+        self.pick(1)
+        self.playing(1)
+        self.seek(10)
+        self.playing(1, 15.5)
+        self.page.click("#closePlayer")
+        self.page.evaluate("sendOut()")
+        self.saved(lambda e: e["time"] > 14)
+        self.site.ask("/api/progress", {"events": [{"key": "a:1", "do": "play", "ep": 1, "t": 80, "d": 120, "sid": "other", "n": 1, "age": 0}]})
+        # Slow only for the answer (in the page, so that nothing else waits for it).
+        self.page.evaluate("""() => { const real = window.fetch;
+            window.fetch = (u, o) => String(u).startsWith('/api/progress') && !o?.method ? new Promise(r => setTimeout(r, 6000)).then(() => real(u, o)) : real(u, o); }""")
+        self.pick(1)
+        self.assertLess(self.playing(1)["t"], 30)
+        self.until(lambda s: s["t"] > 79, 12, why="it goes to the newer place")
+        self.page.evaluate("sendOut()")
+        self.page.wait_for_timeout(500)
+        self.assertGreaterEqual(self.entry()["time"], 79)
+
     def test_removed_on_one_device_is_removed_on_the_other(self):
         self.open()
         self.pick(1)
@@ -408,7 +440,7 @@ class Devices(Browser):
         tv.wait_for_timeout(500)
         self.assertTrue(self.entry()["gone"])
         self.page.goto(self.site.url + "/")
-        self.page.wait_for_function("!library()['a:1']")
+        wait_for(self.page, "!library()['a:1']")
 
     def test_what_the_page_of_before_kept_on_the_device_is_handed_over(self):
         old = {"a:77": {"id": 77, "url": None, "name": "Other show", "cover": "", "banner": "", "seen": [1], "ep": 2, "dub": False,
@@ -416,18 +448,18 @@ class Devices(Browser):
         self.context.add_init_script("if (!localStorage.getItem('test')) { localStorage.setItem('test', '1'); localStorage.setItem('anime.library', %s); }"
                                      % json.dumps(json.dumps(old)))
         self.open("/")
-        self.page.wait_for_function("read('anime.sync', '') === 2")
+        wait_for(self.page, "read('anime.sync', '') === 2")
         got = self.site.ask("/api/progress")["entries"]["a:77"]
         self.assertEqual((got["ep"], got["time"], got["seen"], got["name"]), (2, 60, [1], "Other show"))
-        self.page.wait_for_function("library()['a:77']?.places?.['2']?.[0] === 60")
+        wait_for(self.page, "library()['a:77']?.places?.['2']?.[0] === 60")
 
     def test_after_the_last_episode_it_says_so(self):
         self.open()
-        last = self.page.wait_for_function("current?.episodes?.at(-1)").json_value()
+        last = wait_for(self.page, "current?.episodes?.at(-1)")
         self.pick(last)
         self.playing(last)
         self.seek(fakes.SECONDS - 2)
-        self.page.wait_for_function("library()['a:1'].caught === true")
+        wait_for(self.page, "library()['a:1'].caught === true")
         self.put_away()
         self.assertTrue(self.saved(lambda e: last in e["seen"])["caught"])
 
@@ -463,7 +495,7 @@ class Remote(Browser):
 
     def test_an_episode_with_the_remote_alone(self):
         self.open()
-        self.page.wait_for_function("document.activeElement && document.activeElement.id === 'playMain'", timeout=8000)
+        wait_for(self.page, "document.activeElement && document.activeElement.id === 'playMain'", 8)
         self.key("Enter")
         self.playing(1)
         self.assertTrue(self.in_player())
@@ -483,7 +515,7 @@ class Remote(Browser):
         self.key("Escape")
         self.assertIsNotNone(self.state()["ep"])                 # Back lets go of the buttons first
         self.key("Escape")
-        self.page.wait_for_function("document.querySelector('#stageWrap').hidden")
+        wait_for(self.page, "document.querySelector('#stageWrap').hidden")
 
     def test_the_remote_still_works_after_a_source_changed_by_itself(self):
         self.open()

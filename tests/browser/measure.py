@@ -25,7 +25,7 @@ SHOWN = f"""() => {{ try {{ const v = {run.VIDEO}; return v.readyState > 2 && !v
 def press(page, episode):
     page.evaluate("window.fromHere = 0.05")
     page.evaluate(PRESS, episode)
-    return round(page.wait_for_function(SHOWN, polling=30, timeout=120_000).json_value(), 2)
+    return round(run.wait_for(page, SHOWN, 120, 30), 2)
 
 
 def tell(what, times):

@@ -844,8 +844,11 @@ def clean_event(sent):
         raise Problem(400, "Bad progress")
     key, do = sent.get("key"), sent.get("do")
     _known_key(key)
-    # How long ago, not when: clocks differ between devices, and a report can wait in a page for days.
-    event = {"do": do, "at": now_ms() - int(_amount(sent.get("age"), 0, 60 * 86_400_000) or 0),
+    # How long ago, not when: clocks differ between devices, and a report can wait in a page for days. One that cannot
+    # be placed (a device whose clock jumped) is not taken for something new.
+    if _amount(sent.get("age", 0), 0, 60 * 86_400_000) is None:
+        raise Problem(400, "Bad progress")
+    event = {"do": do, "at": now_ms() - int(sent.get("age", 0)),
              "show": _facts(sent["show"]) if isinstance(sent.get("show"), dict) else {}}
     if do in ("open", "play"):
         ep, sid = _amount(sent.get("ep"), 0, 100000), sent.get("sid")
@@ -1283,6 +1286,8 @@ def episodes(url, guest=False):
 GUEST_PLAYS = 8
 guest_plays = {}            # visitor -> [start times in the last minute]
 guest_busy = set()          # visitors with a play running
+guest_hunts = []             # (visitor, Hunt) of guests, while it runs: a search goes on after the play was answered
+GUEST_HUNTS, GUEST_HUNTS_ALL = 2, 3   # searches running at once: per visitor, and for all guests (of play_pool's 8)
 guest_lock = threading.Lock()
 
 
@@ -1293,7 +1298,11 @@ def guest_play_start(visitor):
             for k in [k for k, v in guest_plays.items() if not v or now - v[-1] > 60]:
                 del guest_plays[k]
         recent = [t for t in guest_plays.get(visitor, ()) if now - t < 60]
-        if visitor in guest_busy or len(recent) >= GUEST_PLAYS:
+        guest_hunts[:] = [(who, h) for who, h in guest_hunts if not h.finished]
+        mine = [h for who, h in guest_hunts if who == visitor]
+        for h in mine:
+            h.stopped = True   # what an earlier play still looks for is not wanted any more
+        if visitor in guest_busy or len(recent) >= GUEST_PLAYS or len(mine) >= GUEST_HUNTS or len(guest_hunts) >= GUEST_HUNTS_ALL:
             guest_plays[visitor] = recent
             raise Problem(429, "Too many plays at once. Wait a moment and try again.")
         recent.append(now)
@@ -1355,6 +1364,7 @@ class Hunt:
     def __init__(self, prefer=""):
         self.id, self.born, self.prefer = secrets.token_urlsafe(9), time.monotonic(), prefer
         self.streams, self.given, self.finished, self.stopped, self.error = [], 0, False, False, None
+        self.later, self.later_lock = None, threading.Lock()   # what /api/play/more answered
         self.news = threading.Condition()
 
     def run(self, look):
@@ -1416,35 +1426,48 @@ class Hunt:
         return found
 
 
-hunts, hunts_lock = {}, threading.Lock()   # id -> a Hunt whose later sources nobody has asked for yet
+hunts, hunts_lock, HUNTS = {}, threading.Lock(), 30   # id -> a Hunt that has, or may still find, later sources
 
 
-def hunt(url, episode, dub, guest=False, prefer=""):
+def hunt(url, episode, dub, guest=False, prefer="", visitor=""):
     """The search runs on its own few threads with a time limit, so one source that hangs costs its asker
     PLAY_DEADLINE and the next one PLAY_LOCK_WAIT, not every play from then on."""
     pattern, module, _ = provider_for(url, guest)
     h = Hunt(prefer)
+    if guest:
+        with guest_lock:
+            guest_hunts.append((visitor, h))
     play_pool.submit(h.run, lambda: _found(module, url, pattern, episode, dub, prefer))
     return h
 
 
-def streams(url, episode, dub, guest=False, prefer=""):
+def streams(url, episode, dub, guest=False, prefer="", visitor=""):
     """(the sources to start with, the Hunt that may still find more or None)."""
-    h = hunt(url, episode, dub, guest, prefer)
+    h = hunt(url, episode, dub, guest, prefer, visitor)
     found = h.first()
     if h.finished and h.given == len(h.streams):
         return found, None
     with hunts_lock:
         for key in [k for k, old in hunts.items() if time.monotonic() - old.born > HUNT_KEPT]:
             del hunts[key]
+        while len(hunts) >= HUNTS:
+            del hunts[next(iter(hunts))]
         hunts[h.id] = h
     return found, h
 
 
 def later_streams(key):
+    """Those as the page gets them. Asked again (the answer was lost on its way), it is the same answer."""
     with hunts_lock:
-        h = hunts.pop(key, None)
-    return h.rest() if h else []
+        h = hunts.get(key)
+    if not h:
+        return []
+    with h.later_lock:
+        if h.later is None:
+            found = h.rest()
+            learn_hosts(found)
+            h.later, h.streams = add_sources(found), []
+        return h.later
 
 
 # ---------------------------------------------------- guest link limits ----
@@ -2686,7 +2709,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if guest:
                     spend(4)
-                found, hunting = streams(one("url"), episode, dub, guest, prefer)
+                found, hunting = streams(one("url"), episode, dub, guest, prefer, visitor)
             except Problem as e:
                 if e.status == 504:
                     count_play(provider, "timeout")
@@ -2709,9 +2732,7 @@ class Handler(BaseHTTPRequestHandler):
             learn_hosts(found)
             return self.json(200, {"episode": episode, "sources": add_sources(found), **({"more": hunting.id} if hunting else {})})
         if path == "/api/play/more":   # the sources that answered after the first ones were given out
-            found = later_streams(one("id"))
-            learn_hosts(found)
-            return self.json(200, {"sources": add_sources(found)})
+            return self.json(200, {"sources": later_streams(one("id"))})
         return self.json(404, {"error": "Not found"})
 
     def playlist(self, m, text, base, relay_only):
@@ -2726,8 +2747,11 @@ class Handler(BaseHTTPRequestHandler):
         if not target:
             return self.send(404, "Not found", extra=MEDIA_CSP)
         m.touched = time.time()
-        if m.master and m.master[0] == target and time.time() - m.master[3] < MASTER_FRESH:
-            return self.playlist(m, m.master[1], m.master[2], relay_only)
+        master = m.master
+        if master and time.time() - master[3] >= MASTER_FRESH:
+            master = m.master = None
+        if master and master[0] == target:
+            return self.playlist(m, master[1], master[2], relay_only)
         headers = {**m.headers, "Accept-Encoding": "identity"}
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]

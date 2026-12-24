@@ -525,8 +525,22 @@ class Site(unittest.TestCase):
         self.assertEqual([s["name"] for s in data["sources"]], ["a"])
         _, _, more = self.ask("/api/play/more?id=" + data["more"], who="owner")
         self.assertEqual([s["name"] for s in more["sources"]], ["b"])
-        self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner")[2], {"sources": []})   # given once
+        self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner")[2], more)   # a lost answer can be asked for again
         self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+
+    def test_a_guests_searches_leave_room_for_the_owner(self):
+        self.hunting([(0, {"name": "a", "rank": 0}), (3, {"name": "b", "rank": 1})])
+        play = lambda who, ip: self.ask("/api/play?url=https://x.example/watch/a&ep=1", who=who, headers={"X-Real-IP": ip})[0]   # noqa: E731
+        server.guest_plays.clear()
+        try:
+            self.assertEqual([play("guest", "203.0.113.1") for _ in range(3)], [200, 200, 429])   # two searches still run
+            self.assertEqual([play("guest", f"203.0.113.{n}") for n in (2, 3)], [200, 429])       # three for all guests
+            self.assertEqual(play("owner", "203.0.113.9"), 200)
+        finally:
+            server.guest_plays.clear()
+            for _, h in server.guest_hunts:
+                h.stopped = True
+            server.guest_hunts.clear()
 
     def test_a_better_source_gets_a_moment(self):
         self.hunting([(0, {"name": "c", "rank": 2}), (0.15, {"name": "a", "rank": 0}), (4, {"name": "b", "rank": 1})])
@@ -678,7 +692,8 @@ class Site(unittest.TestCase):
 
     def test_events_that_make_no_sense_are_passed_over(self):
         bad = [None, {}, {"key": "x:1", "do": "gone"}, {"key": "a:7", "do": "open", "ep": 1}, {"key": "a:7", "do": "open", "ep": "1", "sid": "a"},
-               {"key": "a:7", "do": "play", "ep": 1, "sid": "a b"}, {"key": "a:7", "do": "drop"}]
+               {"key": "a:7", "do": "play", "ep": 1, "sid": "a b"}, {"key": "a:7", "do": "drop"},
+               {**self.played(9, 100), "key": "a:7", "age": 61 * 86_400_000}, {**self.played(9, 100), "key": "a:7", "age": -5}]
         status, _, data = self.tell(*bad, self.played(1, 100))
         self.assertEqual((status, list(data["entries"]), set(server.watch.read())), (200, ["a:5"], {"a:5"}))
         for body in ({"events": []}, {"events": {}}, {"events": [self.played(1, 1)] * 51}):

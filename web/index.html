@@ -775,7 +775,8 @@ function sendOut(leaving = false) {
     const run = fetch('/api/progress', {method: 'POST', keepalive: leaving, headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body,
         ...(leaving ? {} : {signal: AbortSignal.timeout?.(15_000)})}).then(async r => {
         if (!r.ok && ![400, 413].includes(r.status)) throw new Error();   // those two would never be taken
-        const d = r.ok ? await r.json() : {};
+        const d = r.ok ? await r.json() : {entries: {}};
+        if (!d.entries) throw new Error();   // not this site's answer
         for (const [k] of batch) outDrop(k);
         take(d.entries || {}, began);
         if (outAll().length) sendTimer ||= setTimeout(sendOut, all.length > batch.length ? 0 : 10_000);
@@ -804,7 +805,12 @@ async function handOver(theirs) {
     for (const [k, e] of Object.entries(lib)) if (SYNC_KEY.test(k) && e.updated > (theirs[k]?.updated || 0)) old[k] = e;
     for (const [k, at] of Object.entries(gone)) if (!lib[k] && SYNC_KEY.test(k) && at > (theirs[k]?.updated || 0)) old[k] = {gone: true, updated: at};
     const keys = Object.keys(old);
-    for (let i = 0; i < keys.length; i += 20) await api('/api/progress', {entries: Object.fromEntries(keys.slice(i, i + 20).map(k => [k, old[k]]))});
+    const send = some => api('/api/progress', {entries: Object.fromEntries(some.map(k => [k, old[k]]))});
+    for (let i = 0; i < keys.length; i += 20) {
+        const some = keys.slice(i, i + 20), refused = e => { if (![400, 413].includes(e.status)) throw e; };
+        // One that can never be taken is left out, and does not hold up the others.
+        await send(some).catch(async e => { refused(e); for (const k of some) await send([k]).catch(refused); });
+    }
     try { localStorage.setItem('anime.sync', '2'); localStorage.removeItem('anime.gone'); } catch {}
     return keys.length;
 }
@@ -816,14 +822,15 @@ function pullProgress(age = 15_000, key = '') {
     if (pulls.has(key)) return pulls.get(key);
     if (!key && Date.now() - pulledAt < age) return Promise.resolve();
     const ask = async () => {
-        await sendOut();
+        // With something of this show still to be sent, the answer to that is its state with everything merged in.
+        if (key && writable && waiting(key)) { const under = sending; await sendOut(); if (under && waiting(key)) await sendOut(); return; }
         let since = Date.now(), d = await api('/api/progress' + (key ? '?key=' + encodeURIComponent(key) : ''));
         writable = Boolean(d.writable);
         if (!writable) for (const [k, v] of outAll()) if (touched.has(v.event.key)) outDrop(k);   // a guest's: never sent
         if (writable && !key && read('anime.sync', '') !== 2 && await handOver(d.entries)) { since = Date.now(); d = await api('/api/progress'); }
         if (!key || read('anime.sync', '') === 2 || !writable) take(d.entries || {}, since, !key);
         if (!key) pulledAt = Date.now();
-        if (writable && outAll().length) sendTimer ||= setTimeout(sendOut, 10_000);
+        if (writable && outAll().length) await sendOut();
     };
     const load = ask().catch(() => {}).finally(() => pulls.delete(key));
     pulls.set(key, load);
@@ -862,7 +869,7 @@ async function api(path, body) {
     if (!r || (UNREACHABLE.has(r.status) && !own())) throw new Error('The site is restarting. Try again in a moment.');
     if (r.status === 401 && body === undefined) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); throw new Error('Sign in first'); }
     let data = {}; try { data = await r.json(); } catch {}
-    if (!r.ok) throw new Error(data.error || 'Something went wrong. Try again.');
+    if (!r.ok) throw Object.assign(new Error(data.error || 'Something went wrong. Try again.'), {status: r.status});
     return data;
 }
 let toastTimer;
@@ -1503,13 +1510,14 @@ async function useSource(pick, show, episode) {
 
 // ---- the player's frame: loaded once, then given one video after another ----
 // It stays while episodes and sources change, so fullscreen, volume, speed and the subtitle choice stay with it.
-let playerLoad = null;   // a promise of the frame's window
+let playerLoad = null, playerLate = 0;   // a promise of the frame's window
 function player() {
     return playerLoad ??= new Promise((resolve, reject) => {
-        const late = setTimeout(() => { playerLoad = null; reject(new Error('The player did not load. Try again.')); }, 20000);
+        clearTimeout(playerLate);
+        playerLate = setTimeout(() => { playerLoad = null; reject(new Error('The player did not load. Try again.')); }, 20000);
         frame.onload = () => {
             let win; try { win = frame.contentWindow; if (!win.loadMedia) return; } catch { return; }
-            clearTimeout(late); frame.onload = null;
+            clearTimeout(playerLate); frame.onload = null;
             attachPlayer(win); resolve(win);
         };
         frame.src = '/player.html';
@@ -1518,7 +1526,7 @@ function player() {
 const playerWindow = () => { try { return frame.contentWindow.loadMedia ? frame.contentWindow : null; } catch { return null; } };
 function stopPlayer() {
     playRun++;
-    clearTimeout(startTimer);
+    clearTimeout(startTimer); clearTimeout(playerLate);
     playerLoad = session = null;
     frame.onload = null;
     frame.src = 'about:blank';
@@ -1567,10 +1575,14 @@ async function play(episode, {fresh = false, at = null, hold = false} = {}) {
     const show = current, run = ++playRun;
     clearTimeout(startTimer);
     session = null;
-    if (!fresh) show.again = 0;
-    // Where another device left it, asked for while the sources are looked for; playing waits for it 1.5 s at most.
-    const synced = fresh ? null : Promise.race([pullProgress(0, show.key), pause(1500)]);
-    if (!fresh || !show.sitting) show.sitting = newSitting(show.key, episode);
+    if (!fresh) show.again = show.slow = 0;
+    // Where another device left it, asked for while the sources are looked for. Playing waits for that 1.5 s at most, but
+    // nothing is reported before it is here (or has failed): the stale place of this page would count as the newest.
+    if (!fresh || !show.sitting) {
+        show.sitting = newSitting(show.key, episode);
+        show.sitting.synced = Promise.race([pullProgress(0, show.key), pause(20_000)]);
+    }
+    const sitting = show.sitting;
     show.episode = episode; show.sources = null; show.page = null;
     try { playerWindow()?.unloadMedia(); } catch {}
     player().catch(() => {});   // loads beside the search for sources
@@ -1595,12 +1607,23 @@ async function play(episode, {fresh = false, at = null, hold = false} = {}) {
         if (first > 0) d.sources.unshift(...d.sources.splice(first, 1));
         show.sources = d.sources; show.rest = d.rest;
         d.rest.then(() => { if (current === show && show.sources === d.sources) drawSource(); });
-        await synced;
+        if (!fresh) sitting.synced.then(() => opened(show, sitting));
+        await Promise.race([sitting.synced, pause(1500)]);
         if (run !== playRun) return;
-        if (!fresh) noteOpen(show, show.sitting);
         drawActions();
         loadSource(0, {at, hold});
     } catch (e) { if (run === playRun) cover(e.message + (show.dub ? ' Try Sub.' : ''), true); }
+}
+// The server's state is here: from now on this sitting reports. When it came late, the picture goes to the newer place.
+function opened(show, sitting) {
+    if (current !== show || show.sitting !== sitting || sitting.opened) return;
+    sitting.opened = true;
+    noteOpen(show, sitting);
+    drawActions();
+    const s = session, place = resumeAt(show), video = playerVideo();
+    if (s?.show !== show || !place || Math.abs(place - s.at) < 30) return;
+    if (!s.moving) s.late = place;
+    else if (video && Math.abs(video.currentTime - s.at) < 40) video.currentTime = place;
 }
 // Lock screen, headset and notification controls (Media Session): set in this page and in the player's frame, since
 // browsers differ in which one they take while the frame plays.
@@ -1665,6 +1688,7 @@ function skipButton(win, video) {
 let session = null;
 const STALL = 20_000;        // a picture that has not moved for this long: the source is given up
 const START = 15_000;        // the same for one that has not begun, while there are others to try (else twice that)
+// After one was given up for that, the connection may be what is slow (show.slow): the next ones get longer.
 function drawSource() {
     const show = current, source = show?.sources?.[show.sourceIndex];
     if (!source) return;
@@ -1685,12 +1709,12 @@ async function loadSource(index, {byHand = false, at = null, hold = false, quiet
     drawSource();
     cover('Loading video…', false, true);
     clearTimeout(startTimer);
-    const others = show.sources.some((s, i) => i !== index && !s.dead);
-    startTimer = setTimeout(() => sourceFailed(mine, 'This source did not start.'), others ? START : 2 * START);
     const absolute = p => new URL(p, location.origin).href;
     try {
         const win = await player();
         if (session !== mine) return;
+        const others = show.sources.some((s, i) => i !== index && !s.dead);
+        startTimer = setTimeout(() => sourceFailed(mine, 'This source did not start.', true), (others ? START : 2 * START) * (show.slow ? 2 : 1));
         win.loadMedia({url: absolute(source.url), hls: source.hls, title: `${show.name}: Episode ${show.episode}`, start: mine.at, paused: hold,
             subtitle_tracks: source.subtitle_tracks.map(t => ({...t, url: absolute(t.url)}))});
         mediaControls(show, win.document.querySelector('video'));
@@ -1700,9 +1724,10 @@ async function loadSource(index, {byHand = false, at = null, hold = false, quiet
 }
 // A source that cannot go on: the next one takes over at the same place. When none is left, the sources are asked for
 // once more (their addresses may have run out), and only then is it said.
-async function sourceFailed(mine, reason) {
+async function sourceFailed(mine, reason, slow = false) {
     if (session !== mine) return;
     const {show, source} = mine, video = playerVideo();
+    if (slow) show.slow = (show.slow || 0) + 1;
     clearTimeout(startTimer);
     const began = mine.started, at = began ? video?.currentTime || mine.at : mine.at, hold = began ? Boolean(video?.paused) : mine.hold;
     mine.started = false;   // whatever its video still does is not progress
@@ -1731,7 +1756,12 @@ function attachPlayer(win) {
     const video = win.document.querySelector('video');
     skipButton(win, video);
     win.document.getElementById('player').addEventListener('mediafail', () => { if (session) sourceFailed(session, 'This source could not be played.'); });
-    video.addEventListener('playing', () => { if (session) { document.body.classList.remove('idle'); session.moved = Date.now(); } });
+    video.addEventListener('playing', () => {
+        const s = session;
+        if (!s) return;
+        document.body.classList.remove('idle'); s.moved = Date.now(); s.moving = true;
+        if (s.late) { video.currentTime = s.late; s.late = 0; }
+    });
     video.addEventListener('pause', () => { if (session) document.body.classList.add('idle'); });
     video.addEventListener('loadedmetadata', () => {
         const s = session;
@@ -1739,7 +1769,7 @@ function attachPlayer(win) {
         s.started = true; s.moved = Date.now(); clearTimeout(startTimer); cover('');
         if (s.at && Number.isFinite(video.duration) && s.at > video.duration - 5) video.currentTime = 0;   // another cut of it
         const name = sourceName(s.source);
-        if (name && library()[s.show.key]?.src !== name) noteFact(s.show, {src: name});
+        s.show.sitting.synced.then(() => { if (name && library()[s.show.key]?.src !== name) noteFact(s.show, {src: name}); });
         offerSkips(s.show, s.run);
     });
     video.addEventListener('seeking', () => { if (session) session.moved = Date.now(); });
@@ -1749,11 +1779,11 @@ function attachPlayer(win) {
         s.moved = Date.now();
         if (Math.abs(video.currentTime - s.lastSaved) < 5) return;
         s.lastSaved = video.currentTime;
-        if (video.currentTime > s.at + 60) s.show.again = 0;   // it plays: a later failure may ask for sources once more
+        if (video.currentTime > s.at + 60) s.show.again = s.show.slow = 0;   // it plays: a later failure may ask for sources once more
         const {show} = s;
         if (video.duration > 60 && video.duration - video.currentTime < 180) prefetchNext(show);
         mediaPosition(video);
-        if (notePlay(show, show.sitting, video.currentTime, video.duration || 0)) tellAniList(show, show.episode);
+        if (show.sitting.opened && notePlay(show, show.sitting, video.currentTime, video.duration || 0)) tellAniList(show, show.episode);
     });
     video.addEventListener('ended', () => {
         const s = session;
@@ -1768,8 +1798,10 @@ function attachPlayer(win) {
 setInterval(() => {
     const s = session, video = s?.started && !s.waiting && playerVideo();
     if (!video || document.hidden) { if (s) s.moved = Date.now(); return; }
-    if (video.paused || video.ended || video.readyState > 2) s.moved = Date.now();
-    else if (Date.now() - s.moved > STALL) sourceFailed(s, 'This source stopped.');
+    // A slow connection is not a dead source: as long as more of it arrives, it is waited for.
+    const b = video.buffered, had = b.length ? b.end(b.length - 1) : 0;
+    if (video.paused || video.ended || video.readyState > 2 || had !== s.had) { s.moved = Date.now(); s.had = had; }
+    else if (Date.now() - s.moved > STALL * (s.show.slow ? 3 : 1)) sourceFailed(s, 'This source stopped.', true);
 }, 1000);
 window.toggleTheater = () => document.body.classList.toggle('theater');
 
