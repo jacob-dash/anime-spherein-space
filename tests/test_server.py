@@ -175,7 +175,9 @@ class Site(unittest.TestCase):
         server.cache.data.clear()
         server.guest_budget.seen.clear()
         server.progress_kv.data.clear()
+        server.watch.files.data.clear()
         server.picks_kv.data.clear()
+        server.media_kv.data.clear()
         NewsMapStub.calls.clear()
 
     def ask(self, path, method="GET", headers=None, body=None, who=None, host=HOST):
@@ -392,11 +394,12 @@ class Site(unittest.TestCase):
             out = m.playlist(body, "https://cdn.example/a/index.m3u8").decode().splitlines()
         finally:
             server.serves_openly = old
-        self.assertEqual(out[1], f'#EXT-X-KEY:METHOD=AES-128,URI="/m/{m.id}/0"')
+        key = lambda url: f"/m/{m.id}/{server.Media.key(url)}"  # noqa: E731
+        self.assertEqual(out[1], f'#EXT-X-KEY:METHOD=AES-128,URI="{key("https://cdn.example/a/key.bin")}"')
         self.assertEqual(out[2], '#EXT-X-KEY:METHOD=AES-128,URI="data:text/plain;base64,AAAA"')   # left for the player
         self.assertEqual(out[3], '#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI="skd://drm"')
-        self.assertEqual((out[5], out[7]), (f"/m/{m.id}/1", f"/m/{m.id}/2"))
-        self.assertEqual(m.urls, ["https://cdn.example/a/key.bin", "https://cdn.example/a/seg1.ts", "https://other.example/seg2.ts"])
+        self.assertEqual((out[5], out[7]), (key("https://cdn.example/a/seg1.ts"), key("https://other.example/seg2.ts")))
+        self.assertEqual(list(m.urls.values()), ["https://cdn.example/a/key.bin", "https://cdn.example/a/seg1.ts", "https://other.example/seg2.ts"])
 
     def test_one_source_cannot_register_without_end(self):
         m = server.Media({"stream_url": "https://cdn.example/a.m3u8"})
@@ -484,11 +487,133 @@ class Site(unittest.TestCase):
             self.assertLess(time.time() - began, 2)
             Provider.release.set()
             time.sleep(0.2)
-            self.assertEqual(server.streams("https://x.example/watch/a", 3, False), [])   # and it recovers
+            self.assertEqual(server.streams("https://x.example/watch/a", 3, False), ([], None))   # and it recovers
             self.assertEqual(Provider.SUPERANIME_TYPE_OF, "sub")
         finally:
             Provider.release.set()
             server.provider_for, server.PLAY_DEADLINE, server.PLAY_LOCK_WAIT = saved
+
+    # ---- the search for sources ----
+    def hunting(self, steps, prefer=""):
+        """streams() with a provider that gives `steps`: (seconds to wait, a stream or an error)."""
+        class Provider:
+            closed = []
+
+            @staticmethod
+            def find_sources(session, show, episode, kind, prefer, most):
+                try:
+                    for wait, what in steps:
+                        time.sleep(wait)
+                        if isinstance(what, Exception):
+                            raise what
+                        yield {"stream_url": f"https://{what['name'].split('/')[-1]}.example/master.m3u8", "quality": 1080, **what}
+                finally:
+                    Provider.closed.append(show)
+        saved = {name: getattr(server, name) for name in ("provider_for", "BETTER_WAIT", "WISHED_WAIT")}
+        self.addCleanup(lambda: [setattr(server, name, value) for name, value in saved.items()])
+        server.BETTER_WAIT = server.WISHED_WAIT = 2   # generous: a busy PC must not fail these
+        server.provider_for = lambda url, guest=False: (re.match(r".*/watch/(\w+)", url), Provider, "test")
+        self.addCleanup(lambda: setattr(server, "learn_hosts", learn))
+        learn, server.learn_hosts = server.learn_hosts, lambda streams: None
+        return Provider
+
+    def test_play_answers_with_the_first_good_source_and_gives_the_rest_later(self):
+        self.hunting([(0, {"name": "a", "rank": 0}), (2.5, {"name": "b", "rank": 1})])
+        began = time.time()
+        _, _, data = self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")
+        self.assertLess(time.time() - began, 2)
+        self.assertEqual([s["name"] for s in data["sources"]], ["a"])
+        _, _, more = self.ask("/api/play/more?id=" + data["more"], who="owner")
+        self.assertEqual([s["name"] for s in more["sources"]], ["b"])
+        self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner")[2], {"sources": []})   # given once
+        self.assertEqual(self.ask("/api/play/more?id=" + data["more"], who="owner", headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+
+    def test_a_better_source_gets_a_moment(self):
+        self.hunting([(0, {"name": "c", "rank": 2}), (0.15, {"name": "a", "rank": 0}), (4, {"name": "b", "rank": 1})])
+        data = self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")[2]
+        self.assertEqual([s["name"] for s in data["sources"]], ["a", "c"])
+
+    def test_the_wished_source_gets_longer_and_comes_first(self):
+        self.hunting([(0, {"name": "a", "rank": 1}), (0.7, {"name": "b", "rank": 0, "quality": 720}), (4, {"name": "c", "rank": 2})])
+        data = self.ask("/api/play?url=https://x.example/watch/a&ep=1&prefer=b", who="owner")[2]
+        self.assertEqual([s["name"] for s in data["sources"]], ["b", "a"])
+
+    def test_a_search_that_breaks_later_keeps_what_it_had(self):
+        self.hunting([(0, {"name": "a", "rank": 0}), (0.1, RuntimeError("the page changed"))])
+        data = self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")[2]
+        self.assertEqual([s["name"] for s in data["sources"]], ["a"])
+        self.hunting([(0, server.httpx.ConnectError("away"))])
+        self.assertEqual(self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")[0], 502)
+
+    def test_nothing_found_and_too_late(self):
+        self.hunting([])
+        self.assertEqual(self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")[0], 404)
+        old, server.PLAY_DEADLINE = server.PLAY_DEADLINE, 0.2
+        try:
+            provider = self.hunting([(0.6, {"name": "a"}), (0, {"name": "b"})])
+            status, headers, _ = self.ask("/api/play?url=https://x.example/watch/a&ep=1", who="owner")
+            self.assertEqual((status, headers.get("X-Answered-By")), (504, "anime"))   # the page does not ask again
+            time.sleep(0.8)
+            self.assertEqual(provider.closed, ["a"])   # and the search has stopped
+        finally:
+            server.PLAY_DEADLINE = old
+
+    # ---- an episode goes on after a restart ----
+    def test_a_source_survives_a_restart(self):
+        old, server.serves_openly = server.serves_openly, lambda url: False
+        try:
+            source = server.add_sources([{"stream_url": "https://cdn.example/a/master.m3u8", "headers": {"Referer": "https://site.example/"},
+                                          "subtitle": ["https://cdn.example/en.vtt"], "name": "a"}])[0]
+            _, _, mid, key = source["url"].split("/")
+            m = server.media[mid]
+            m.playlist("#EXTM3U\n#EXTINF:4,\nseg1.ts", "https://cdn.example/a/index.m3u8")
+            m.save()
+            server.media.clear()   # a new process
+            piece = server.Media.key("https://cdn.example/a/seg1.ts")
+            back = server.find_media(mid, piece)
+            self.assertEqual((back.headers, back.urls[piece], back.urls[key], back.subtitles, back.host),
+                             ({"Referer": "https://site.example/"}, "https://cdn.example/a/seg1.ts", "https://cdn.example/a/master.m3u8",
+                              {"https://cdn.example/en.vtt"}, "cdn.example"))
+            # an address the other copy of the server adds during a deploy
+            other = server.Media.load(mid)
+            other.register("https://cdn.example/a/seg2.ts")
+            other.save()
+            self.assertIn("https://cdn.example/a/seg2.ts", server.find_media(mid, server.Media.key("https://cdn.example/a/seg2.ts")).urls.values())
+            self.assertIn(piece, server.media_kv.get(mid)["urls"])
+            self.assertIsNone(server.find_media("A" * 12, piece))
+            self.assertEqual(self.ask(f"/m/{mid}/{'B' * 12}", who="owner")[0], 404)
+        finally:
+            server.serves_openly = old
+
+    def test_stored_sources_are_let_go(self):
+        now = int(time.time())
+        doc = lambda at: {"headers": {}, "host": "cdn.example", "urls": {}, "subs": [], "at": at}  # noqa: E731
+        old, server.MEDIA_ROWS = server.MEDIA_ROWS, 3
+        try:
+            server.media_kv.put_many({f"{n:012}": doc(now - n) for n in range(5)} | {"x" * 12: doc(now - 2 * 86400)})
+            self.assertIsNone(server.Media.load("x" * 12))
+            server.media_swept = 0
+            server.sweep_media()
+            self.assertEqual(set(server.media_kv.all()), {f"{n:012}" for n in range(3)})
+        finally:
+            server.MEDIA_ROWS = old
+
+    def test_playback_goes_on_without_the_database(self):
+        class Away:
+            def __getattr__(self, name):
+                def fail(*_):
+                    raise server.Problem(503, "away")
+                return fail
+        old, server.media_kv = server.media_kv, Away()
+        try:
+            source = server.add_sources([{"stream_url": "https://cdn.example/a/master.m3u8"}])[0]
+            _, _, mid, key = source["url"].split("/")
+            m = server.find_media(mid, key)
+            m.register("https://cdn.example/seg.ts")
+            m.save()
+            self.assertEqual(len(m.unsaved), 1)   # tried again with the next playlist
+        finally:
+            server.media_kv = old
 
     # ---- answers ----
     def test_pages_carry_their_policies(self):
@@ -507,27 +632,101 @@ class Site(unittest.TestCase):
     def save(self, entries, who="owner", **kw):
         return self.ask("/api/progress", method="POST", body={"entries": entries}, who=who, **kw)
 
-    def test_progress_newest_copy_wins(self):
+    def tell(self, *events, who="owner", **kw):
+        return self.ask("/api/progress", method="POST", body={"events": list(events)}, who=who, **kw)
+
+    @staticmethod
+    def played(ep, t, sid="phone", n=1, ago=0, **more):
+        return {"key": "a:5", "do": "play", "ep": ep, "t": t, "d": 1400, "sid": sid, "n": n, "age": ago * 1000, **more}
+
+    def entry(self, key="a:5"):
+        return self.ask("/api/progress", who="owner")[2]["entries"][key]
+
+    def test_a_stale_device_does_not_undo_another(self):
+        """The bug of before: opening a show on a phone that had slept stamped its old copy as the newest."""
+        self.tell(self.played(3, 300, ago=9000, show={"id": 5, "name": "Show"}))
+        self.tell(self.played(3, 1300, sid="tv", n=1, ago=5000), self.played(4, 1300, sid="tv2", n=1, ago=3000), self.played(5, 700, sid="tv3", n=1, ago=60))
+        _, _, data = self.tell({"key": "a:5", "do": "set", "show": {"dub": True}}, {"key": "a:5", "do": "open", "ep": 5, "sid": "phone2", "n": 1, "age": 0})
+        got = data["entries"]["a:5"]
+        self.assertEqual((got["ep"], got["time"], got["seen"], got["dub"], got["name"]), (5, 700, [3, 4], True, "Show"))
+        self.assertEqual(self.entry(), got)
+
+    def test_a_report_that_waited_takes_its_own_time(self):
+        self.tell(self.played(6, 900, sid="tv", ago=100))
+        self.tell(self.played(6, 200, ago=4000), self.played(2, 1390, sid="phone0", n=3, ago=8000, ended=True))
+        got = self.entry()
+        self.assertEqual((got["ep"], got["time"], got["seen"], got["places"]), (6, 900, [2], {"6": [900, 1400]}))
+
+    def test_every_episode_keeps_its_place(self):
+        self.tell(self.played(3, 500, ago=100), self.played(4, 200, sid="b", ago=50))
+        got = self.entry()
+        self.assertEqual((got["ep"], got["places"]), (4, {"3": [500, 1400], "4": [200, 1400]}))
+
+    def test_after_the_last_episode_there_is_nothing_to_resume(self):
+        self.tell(self.played(12, 1390, ended=True, show={"out": 12}))
+        self.assertEqual((self.entry()["ep"], self.entry()["caught"], self.entry()["time"]), (13, True, 0))
+        self.tell(self.played(3, 1390, sid="b", ended=True, show={"out": 24}))
+        self.assertEqual((self.entry()["ep"], "caught" in self.entry()), (13, False))   # after the furthest one watched
+
+    def test_a_removed_show_stays_removed_until_it_is_watched_again(self):
+        self.tell(self.played(3, 500, ago=100, show={"name": "Show"}))
+        self.assertTrue(self.tell({"key": "a:5", "do": "gone", "age": 50_000})[2]["entries"]["a:5"]["gone"])
+        self.tell(self.played(2, 1390, sid="late", ago=80, ended=True))   # from before it was removed
+        self.assertTrue(self.entry()["gone"])
+        self.tell(self.played(1, 100, sid="new"))
+        self.assertEqual((self.entry()["ep"], self.entry()["time"], self.entry()["seen"], self.entry()["name"]), (1, 100, [], "Show"))
+
+    def test_events_that_make_no_sense_are_passed_over(self):
+        bad = [None, {}, {"key": "x:1", "do": "gone"}, {"key": "a:7", "do": "open", "ep": 1}, {"key": "a:7", "do": "open", "ep": "1", "sid": "a"},
+               {"key": "a:7", "do": "play", "ep": 1, "sid": "a b"}, {"key": "a:7", "do": "drop"}]
+        status, _, data = self.tell(*bad, self.played(1, 100))
+        self.assertEqual((status, list(data["entries"]), set(server.watch.read())), (200, ["a:5"], {"a:5"}))
+        for body in ({"events": []}, {"events": {}}, {"events": [self.played(1, 1)] * 51}):
+            self.assertEqual(self.ask("/api/progress", method="POST", body=body, who="owner")[0], 400)
+
+    def test_one_show_alone(self):
+        self.tell(self.played(1, 100), {**self.played(1, 100), "key": "a:6"})
+        self.assertEqual(list(self.ask("/api/progress?key=a:6", who="owner")[2]["entries"]), ["a:6"])
+        self.assertEqual(self.ask("/api/progress?key=a:77", who="owner")[2]["entries"], {})
+        self.assertEqual(self.ask("/api/progress?key=x", who="owner")[0], 400)
+
+    def test_what_the_version_before_kept_is_taken_over_and_handed_back(self):
+        now = int(time.time() * 1000)
+        server.progress_kv.put("a:5", {"id": 5, "url": None, "name": "Show", "ep": 3, "time": 300.5, "duration": 1420, "seen": [1, 2],
+                                       "dub": True, "src": "hd-1|1080", "cover": "", "banner": "", "updated": now - 90_000})
+        before = self.entry()
+        self.assertEqual((before["ep"], before["time"], before["seen"], before["dub"], before["src"]), (3, 300.5, [1, 2], True, "hd-1|1080"))
+        self.tell(self.played(3, 800))
+        kept = server.progress_kv.get("a:5")   # what that version reads after a way back
+        self.assertEqual((kept["ep"], kept["time"], kept["duration"], kept["seen"], kept["dub"], kept["name"]), (3, 800, 1400, [1, 2], True, "Show"))
+
+    def test_watching_again_is_taken_over_too(self):
+        now = int(time.time() * 1000)
+        server.progress_kv.put("a:5", {"name": "Show", "ep": 2, "time": 600, "duration": 1400, "seen": [1, 2, 3], "updated": now - 90_000})
+        self.assertEqual((self.entry()["ep"], self.entry()["time"]), (2, 600))
+        self.tell(self.played(2, 1390, ended=True))
+        self.assertEqual(self.entry()["ep"], 3)
+
+    # Pages loaded before December 2026 send whole copies of shows.
+    def test_a_whole_copy_is_merged(self):
         now = int(time.time() * 1000)
         phone = {"id": 5, "name": "Show", "ep": 3, "time": 300.5, "duration": 1420, "seen": [1, 2], "dub": False,
-                 "src": "hd-1|1080", "cover": "https://img.example/c.jpg", "updated": now}
+                 "src": "hd-1|1080", "cover": "https://img.example/c.jpg", "updated": now - 1000}
         self.assertEqual(self.save({"a:5": phone})[2], {"saved": 1})
-        self.assertEqual(self.save({"a:5": {**phone, "ep": 1, "updated": now - 5000}})[2], {"saved": 0})   # older: ignored
-        status, _, data = self.ask("/api/progress", who="owner")
-        self.assertEqual((status, data["writable"]), (200, True))
-        got = data["entries"]["a:5"]
-        self.assertEqual((got["ep"], got["time"], got["seen"], got["src"]), (3, 300.5, [1, 2], "hd-1|1080"))
-        self.assertEqual(self.save({"a:5": {"gone": True, "updated": now + 1000}})[2], {"saved": 1})
-        self.assertEqual(self.ask("/api/progress", who="owner")[2]["entries"]["a:5"], {"gone": True, "updated": now + 1000})
+        self.save({"a:5": {**phone, "ep": 1, "seen": [7], "updated": now - 5000}})   # older: only its watched episode counts
+        got = self.entry()
+        self.assertEqual((got["ep"], got["time"], got["seen"], got["src"]), (3, 300.5, [1, 2, 7], "hd-1|1080"))
+        self.save({"a:5": {"gone": True, "updated": now}})
+        self.assertEqual(self.entry(), {"gone": True, "updated": now})
 
     def test_progress_keeps_only_known_fields(self):
         now = int(time.time() * 1000)
         self.save({"a:6": {"updated": now, "name": "x" * 500, "cover": "javascript:alert(1)", "ep": True, "time": -4,
                            "seen": [1, "2", None, 3.5, 10 ** 9], "extra": "<script>", "id": "6"}})
-        got = server.progress_kv.get("a:6")
-        self.assertEqual((len(got["name"]), got["cover"], got["ep"], got["time"], got["seen"], got["id"]), (200, "", None, 0, [1, 3.5], None))
+        got = self.entry("a:6")
+        self.assertEqual((len(got["name"]), got["cover"], got["ep"], got["time"], got["seen"], got["id"]), (200, "", 4, 0, [1, 3.5], None))
         self.assertNotIn("extra", got)
-        for bad in ({"x:1": {"updated": now}}, {"a:7": {"updated": "soon"}}, {"a:7": {"updated": now + 10 ** 10}},
+        for bad in ({"x:1": {"updated": now}}, {"a:7": {"updated": "soon"}}, {"a:7": {"updated": now + 10 ** 10}}, {"a:7": 3},
                     {"u:https://a b": {"updated": now}}, {f"a:{n}": {"updated": now} for n in range(21)}, {}):
             with self.subTest(bad=str(bad)[:40]):
                 self.assertEqual(self.save(bad)[0], 400)
@@ -542,6 +741,7 @@ class Site(unittest.TestCase):
         self.save({"a:5": {"updated": int(time.time() * 1000), "name": "Show"}})
         self.assertEqual(self.ask("/api/progress", who="guest")[2], {"entries": {}, "writable": False})
         self.assertEqual(self.save({"a:8": {"updated": int(time.time() * 1000)}}, who="guest")[0], 403)
+        self.assertEqual(self.tell(self.played(1, 100), who="guest")[0], 403)
         status, _, data = self.local("/api/progress")   # this PC: may look, cannot write without the token
         self.assertEqual((status, data["writable"], list(data["entries"])), (200, False, ["a:5"]))
         self.assertEqual(self.save({"a:8": {"updated": 1}}, who=None, host=f"127.0.0.1:{self.site.server_port}",

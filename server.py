@@ -136,6 +136,7 @@ from sphere_errors import Errors  # noqa: E402
 from sphere_kit import build_info, health, write_atomic  # noqa: E402
 import sphere_pg  # noqa: E402
 import sphere_search  # noqa: E402
+import watch_state  # noqa: E402
 
 sys.path.insert(0, str(ANIMDL))
 os.chdir(ANIMDL)   # AnimDL reads ./animdl_config.yml
@@ -211,15 +212,17 @@ class Problem(Exception):
 
 # PostgreSQL since 2026-12-09 (art.json and access.json in the data folder before): table art (AniList id ->
 # [checked at, picture url]) and table settings (key "access": {"allowed_ids": [...]}). Since 2026-12-13 also
-# progress (the owner's watch progress, one row per show, shared by every device) and picks (AniList id -> the
+# progress (the owner's watch progress as it was kept until December 2026, see WatchStore) and picks (AniList id -> the
 # AnimDL show chosen by hand when the automatic match was wrong). Migrations are append-only.
 DB = sphere_pg.Db("anime", ROOT, [sphere_pg.kv_table_sql("art") + "; " + sphere_pg.kv_table_sql("settings"),
-                                  sphere_pg.kv_table_sql("progress") + "; " + sphere_pg.kv_table_sql("picks")],
+                                  sphere_pg.kv_table_sql("progress") + "; " + sphere_pg.kv_table_sql("picks"),
+                                  sphere_pg.kv_table_sql("media"), sphere_pg.kv_table_sql("watch")],
                   lambda text: Problem(503, text), log, STATE)
 art_kv = sphere_pg.KV(DB, "art", "art.json")
 settings = sphere_pg.KV(DB, "settings", "access.json")
 progress_kv = sphere_pg.KV(DB, "progress", "progress.json")
 picks_kv = sphere_pg.KV(DB, "picks", "picks.json")
+media_kv = sphere_pg.KV(DB, "media", "media.json")   # the sources being played (class Media), for a day
 SEARCH = sphere_search.Search(DB, log)   # find by meaning, "More like this"; quietly nothing without its tables
 
 
@@ -235,7 +238,7 @@ def _record_error(sql, params):
 ERRORS = Errors("anime", _record_error if DB.pool else None, build=build_info(ROOT).get("commit"), root=ROOT,
                 messages=False, spool=STATE / "errors.spool")
 ERROR_ROUTES = {f"/api/{name}" for name in (
-    "art", "calendar", "episodes", "find", "info", "lists", "match", "me", "pick", "play", "progress", "season",
+    "art", "calendar", "episodes", "find", "info", "lists", "match", "me", "pick", "play", "play/more", "progress", "season",
     "skips", "stats", "watched", "watching")} | {"/", "/login", "/healthz", "/csp-report", "/player.html"}
 AWAY = (httpx.TransportError, httpx.HTTPStatusError, OSError, FutureTimeout)   # a source that is away, not a bug here
 
@@ -769,13 +772,16 @@ def mark_watched(media_id, episode):
 
 
 # ------------------------------------------------------ watch progress ----
-# Where the owner stopped in each show (episode, seconds, watched episodes, sub or dub, the source that last
-# played), kept here so a show stopped on the phone resumes on the TV. The page keeps its own copy and sends
-# what changed; per show the newest copy (by the page's "updated" time) wins. A removed show is kept as
-# {"gone": true, "updated"} for a while, so a device that still has it does not bring it back.
+# Where the owner stopped in each episode, what was watched, and per show the audio, the source that last played and
+# what a card needs. The rules are west's (watch_state.py, the same file; the examples are tests/progress-vectors.json):
+# a page sends events with how long ago they happened, never its own copy of the state, and gets the merged state back.
+# On top of those rules here: a show can be removed (what happened before that is forgotten, what came after it stays),
+# and the facts about a show are each kept from the newest event that carried them.
+watch_state.DONE_AT = 0.85   # an episode's ending and preview are longer than a film's credits
 PROGRESS_KEY = re.compile(r"a:\d{1,9}|u:https?://[^\s\x00-\x1f\x7f]{1,400}")
 PROGRESS_KEPT, PROGRESS_GONE_DAYS = 300, 90
-PROGRESS_BODY = 128 * 1024   # a POST of up to 20 shows, each with its list of watched episodes
+PROGRESS_BODY = 128 * 1024   # a POST of up to 50 events, or of 20 shows from a page of before, each with its watched list
+SITTING = re.compile(r"[\w-]{1,40}")
 
 
 def _text(value, most):
@@ -794,58 +800,243 @@ def _amount(value, low, high):
     return int(value) if value == int(value) else float(value)
 
 
-def clean_progress(key, entry):
-    """One show's progress as the page sent it, reduced to the known fields with their types and sizes."""
-    if not isinstance(key, str) or not PROGRESS_KEY.fullmatch(key) or not isinstance(entry, dict):
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def _facts(sent):
+    """What a page may say about a show itself, by field; anything of a wrong type or size is left out."""
+    url = _text(sent.get("url"), 400)
+    found = {
+        "id": _amount(sent.get("id"), 1, 999_999_999) if isinstance(sent.get("id"), int) else None,
+        "url": url if urlsplit(url).scheme in ("http", "https") else None,
+        "name": _text(sent.get("name"), 200), "cover": _https(sent.get("cover")), "banner": _https(sent.get("banner")),
+        "src": _text(sent.get("src"), 80), "out": _amount(sent.get("out"), 0, 100000),   # out: the newest episode there is
+    }
+    found = {k: v for k, v in found.items() if v not in (None, "")}
+    if isinstance(sent.get("dub"), bool):
+        found["dub"] = sent["dub"]
+    return found
+
+
+def _known_key(key):
+    if not isinstance(key, str) or not PROGRESS_KEY.fullmatch(key):
         raise Problem(400, "Bad progress")
-    updated = _amount(entry.get("updated"), 1, time.time() * 1000 + 86_400_000)   # a day of clock difference
+
+
+def clean_progress(key, entry):
+    """One show as a page of before December 2026 sent it (its whole copy), reduced to the known fields."""
+    _known_key(key)
+    updated = _amount(entry.get("updated"), 1, time.time() * 1000 + 86_400_000) if isinstance(entry, dict) else None
     if updated is None:
         raise Problem(400, "Bad progress")
     if entry.get("gone"):
         return {"gone": True, "updated": int(updated)}
     seen = entry.get("seen") if isinstance(entry.get("seen"), list) else []
-    url = _text(entry.get("url"), 400)
-    out = {
-        "updated": int(updated),
-        "id": _amount(entry.get("id"), 1, 999_999_999) if isinstance(entry.get("id"), int) else None,
-        "url": url if urlsplit(url).scheme in ("http", "https") else None,
-        "name": _text(entry.get("name"), 200), "cover": _https(entry.get("cover")), "banner": _https(entry.get("banner")),
-        "ep": _amount(entry.get("ep"), 0, 100000), "dub": entry.get("dub") is True,
-        "time": _amount(entry.get("time"), 0, 86400) or 0, "duration": _amount(entry.get("duration"), 0, 86400) or 0,
-        "seen": sorted({n for n in (_amount(s, 0, 100000) for s in seen[:5000]) if n is not None})[:3000],
-    }
-    if _text(entry.get("src"), 80):
-        out["src"] = _text(entry.get("src"), 80)
+    return {**_facts(entry), "updated": int(updated), "ep": _amount(entry.get("ep"), 0, 100000),
+            "time": _amount(entry.get("time"), 0, 86400) or 0, "duration": _amount(entry.get("duration"), 0, 86400) or 0,
+            "seen": sorted({n for n in (_amount(s, 0, 100000) for s in seen[:5000]) if n is not None})[:3000]}
+
+
+def clean_event(sent):
+    """(key, event) from what a page sent: {key, do: open | play | set | gone, age, ep, t, d, ended, sid, n, show}."""
+    if not isinstance(sent, dict):
+        raise Problem(400, "Bad progress")
+    key, do = sent.get("key"), sent.get("do")
+    _known_key(key)
+    # How long ago, not when: clocks differ between devices, and a report can wait in a page for days.
+    event = {"do": do, "at": now_ms() - int(_amount(sent.get("age"), 0, 60 * 86_400_000) or 0),
+             "show": _facts(sent["show"]) if isinstance(sent.get("show"), dict) else {}}
+    if do in ("open", "play"):
+        ep, sid = _amount(sent.get("ep"), 0, 100000), sent.get("sid")
+        if ep is None or not isinstance(sid, str) or not SITTING.fullmatch(sid):
+            raise Problem(400, "Bad progress")
+        event.update(unit=str(ep), sid=sid, n=int(_amount(sent.get("n"), 0, 1e9) or 0))
+    elif do not in ("set", "gone"):
+        raise Problem(400, "Bad progress")
+    if do == "play":
+        event.update(t=round(_amount(sent.get("t"), 0, 86400) or 0, 1), d=round(_amount(sent.get("d"), 0, 86400) or 0, 1),
+                     ended=sent.get("ended") is True)
+    return key, event
+
+
+def take_facts(doc, facts, at):
+    show, since = doc.setdefault("show", {}), doc.setdefault("since", {})
+    for name, value in facts.items():
+        if at >= since.get(name, 0):
+            show[name], since[name] = value, at
+
+
+def take_event(doc, event):
+    at = event["at"]
+    if event["do"] == "gone":
+        doc["gone"] = max(doc.get("gone", 0), at)
+        for part in ("seen", "unseen"):
+            doc[part] = {unit: when for unit, when in doc[part].items() if when > at}
+        doc["pos"] = {unit: p for unit, p in doc["pos"].items() if p["at"] > at}
+        if doc["last"] and doc["last"]["at"] <= at:
+            doc["last"] = None
+        if doc["again"] <= at:
+            doc["again"] = 0
+        return
+    if at <= doc.get("gone", 0):
+        return
+    take_facts(doc, event["show"], at)
+    if event["do"] != "set":
+        watch_state.apply(doc, event)
+
+
+def adopt_progress(doc, old):
+    """Takes in a whole copy of a show: from the table of the version before, or from a page of before. Its watched
+    episodes are added to those known, and never taken away: a copy that lacks one may only be older."""
+    at = min(int(old.get("updated") or 0), now_ms())
+    if old.get("gone"):
+        return take_event(doc, {"do": "gone", "at": at})
+    if at <= doc.get("gone", 0):
+        return
+    take_facts(doc, _facts(old), at)
+    mine = progress_of(doc)
+    # Marked just before it was opened, so that an episode under way again counts as under way.
+    marked = [unit for unit in map(str, old.get("seen") or []) if unit not in doc["seen"]]
+    if marked:
+        watch_state.apply(doc, {"do": "seen", "units": marked, "at": at - 2})
+    ep, t, d = old.get("ep"), old.get("time") or 0, old.get("duration") or 0
+    if ep is not None and (ep, t) != (mine.get("ep"), mine.get("time")):
+        watch_state.apply(doc, {"do": "open", "unit": str(ep), "at": at - 1})
+        if t:
+            watch_state.apply(doc, {"do": "play", "unit": str(ep), "t": t, "d": d, "at": at})
+    doc["at"] = max(doc["at"], at)
+
+
+def progress_of(doc):
+    """One show as the page keeps it: {updated, id, url, name, ..., ep: the one to play next, time, duration: its place,
+    seen, places: {episode: [seconds, length]}, caught: true when `ep` is not out yet}, or {gone, updated}. The fields
+    of before December 2026 mean what they did, so the version before reads it as its own."""
+    number = lambda unit: _amount(float(unit), 0, 100000)   # noqa: E731
+    units = {*doc["seen"], *doc["pos"], *([doc["last"]["unit"]] if doc["last"] else [])}
+    if not units and doc.get("gone", 0) >= doc["at"] and doc.get("gone"):
+        return {"gone": True, "updated": doc["gone"]}
+    show = doc.get("show") or {}
+    out = {"updated": doc["at"] or max((doc.get("since") or {}).values(), default=0), "id": None, "url": None, "name": "",
+           "cover": "", "banner": "", "dub": False, **{k: v for k, v in show.items() if k != "out"},
+           "ep": None, "time": 0, "duration": 0, "seen": sorted(number(unit) for unit in doc["seen"])}
+    if units:
+        top = max(map(float, units))
+        # How many are out is known from the page that played it last; without that, the next one is taken to be.
+        last_out = max(top, show["out"]) if "out" in show else int(top) + 1
+        order = sorted({*units, *(str(n) for n in range(1, int(min(last_out, 5000)) + 1))}, key=float)
+        unit = watch_state.up_next(doc, order)
+        if unit is None:
+            out.update(ep=int(last_out) + 1, caught=True)
+        else:
+            t, d = watch_state.place(doc, unit)
+            out.update(ep=number(unit), time=t, duration=d if t else 0)
+        out["places"] = {unit: [t, d] for unit in doc["pos"] for t, d in [watch_state.place(doc, unit)] if t}
     return out
 
 
+class WatchStore:
+    """key -> the document of watch_state.py plus {show, since, gone}, in the table `watch`.
+
+    The table `progress` gets the show as progress_of() gives it in the same transaction: that is what the version
+    before December 2026 reads, so it can be put back at any time and goes on from there. Both rows then carry the same
+    updated_at; when they differ, that version wrote last (before this one existed, during a rollout, after a rollback)
+    and its copy is taken in. That is the whole migration: nothing runs at start and nothing is deleted. As in west."""
+
+    def __init__(self, db, old):
+        self.db, self.old, self.files = db, old, sphere_pg.KV(db, "watch", "watch.json")
+
+    @staticmethod
+    def _load(new, old, foreign):
+        doc = new or {**watch_state.blank(), "show": {}, "since": {}, "gone": 0}
+        if isinstance(old, dict) and (foreign or not new):
+            adopt_progress(doc, old)
+        return doc
+
+    def read(self, key=None):
+        """{key: document}, of every show or of one."""
+        if not self.db.enabled:
+            new, old = self.files.all(), self.old.all()
+            return {k: self._load(new.get(k), old.get(k), False) for k in {**old, **new} if key in (None, k)}
+        with self.db.conn() as c:
+            rows = c.execute("select coalesce(w.key, p.key), w.value, p.value, w.updated_at is distinct from p.updated_at "
+                             "from watch w full join progress p on p.key = w.key"
+                             + ("" if key is None else " where coalesce(w.key, p.key) = %s"), () if key is None else (key,)).fetchall()
+        return {row[0]: self._load(*row[1:]) for row in rows}
+
+    def change(self, key, fn):
+        """fn(doc) changes one show's document (a blank one when there is none). Returns the show as it is now."""
+        if not self.db.enabled:
+            def go(new):
+                doc = self._load(dict(new), self.old.get(key), False)
+                fn(doc)
+                new.clear()
+                new.update(doc)
+                self.old.put(key, progress_of(doc))
+                return progress_of(doc)
+            return self.files.change_one(key, go)
+        with self.db.conn() as c:
+            # One change of a show at a time, also its very first one (there is no row to lock yet).
+            c.execute("select pg_advisory_xact_lock(%s, hashtext(%s))", (self.files.key_lock, key))
+            old = c.execute("select value, updated_at from progress where key = %s for update", (key,)).fetchone()
+            new = c.execute("select value, updated_at from watch where key = %s", (key,)).fetchone()
+            doc = self._load(new and new[0], old and old[0], bool(old and new and old[1] != new[1]))
+            fn(doc)
+            shown = progress_of(doc)
+            for table, value in (("progress", shown), ("watch", doc)):
+                c.execute(f"insert into {table} (key, value, updated_at) values (%s, %s, now()) on conflict (key) "
+                          "do update set value = excluded.value, updated_at = excluded.updated_at", (key, sphere_pg.Jsonb(value)))
+            return shown
+
+    def delete(self, key):
+        self.files.delete(key)
+        self.old.delete(key)
+
+
+watch = WatchStore(DB, progress_kv)
+
+
+def save_events(events):
+    """Takes a page's events in and gives back the shows they were about. One that can never be taken is passed over,
+    so that it does not hold up the others the page has waiting."""
+    if not isinstance(events, list) or not 0 < len(events) <= 50:
+        raise Problem(400, "Bad progress")
+    by_show = {}
+    for sent in events:
+        try:
+            key, event = clean_event(sent)
+        except Problem:
+            continue
+        by_show.setdefault(key, []).append(event)
+
+    def take(doc, mine):
+        for event in mine:
+            take_event(doc, event)
+    return {key: watch.change(key, lambda doc, mine=mine: take(doc, mine)) for key, mine in by_show.items()}
+
+
 def save_progress(entries):
-    """Keeps each show's copy when it is newer than the one here. Returns how many were taken."""
+    """Whole copies, from a page loaded before December 2026 or left on a device by one: merged in. How many."""
     if not isinstance(entries, dict) or not 0 < len(entries) <= 20:
         raise Problem(400, "Bad progress")
     cleaned = {k: clean_progress(k, v) for k, v in entries.items()}   # all checked before any is written
-    taken = 0
     for key, entry in cleaned.items():
-        def newer(doc, entry=entry):
-            if (doc.get("updated") or 0) >= entry["updated"]:
-                return False
-            doc.clear()
-            doc.update(entry)
-            return True
-        taken += bool(progress_kv.change_one(key, newer))
-    return taken
+        watch.change(key, lambda doc, entry=entry: adopt_progress(doc, entry))
+    return len(cleaned)
 
 
-def load_progress():
-    """Every show's progress; past PROGRESS_KEPT shows the oldest go, and old removals are forgotten."""
-    found = progress_kv.all()
-    cutoff = (time.time() - PROGRESS_GONE_DAYS * 86400) * 1000
-    ordered = sorted(found.items(), key=lambda kv: -(kv[1].get("updated") or 0) if isinstance(kv[1], dict) else 0)
-    drop = [k for n, (k, v) in enumerate(ordered)
-            if not isinstance(v, dict) or n >= PROGRESS_KEPT or (v.get("gone") and (v.get("updated") or 0) < cutoff)]
-    for key in drop:
-        progress_kv.delete(key)
-        found.pop(key, None)
+def load_progress(key=None):
+    """Every show's progress (or one's); past PROGRESS_KEPT shows the oldest go, and old removals are forgotten."""
+    if key is not None:
+        _known_key(key)
+        return {k: progress_of(doc) for k, doc in watch.read(key).items()}
+    found = {k: progress_of(doc) for k, doc in watch.read().items()}
+    cutoff = now_ms() - PROGRESS_GONE_DAYS * 86_400_000
+    ordered = sorted(found.items(), key=lambda kv: -kv[1]["updated"])
+    drop = [k for n, (k, v) in enumerate(ordered) if n >= PROGRESS_KEPT or (v.get("gone") and v["updated"] < cutoff)]
+    for k in drop:
+        watch.delete(k)
+        found.pop(k, None)
     return found
 
 
@@ -971,8 +1162,11 @@ def stats():
 scrape = public_only(headers={"user-agent": "animdl/1.0.0"}, timeout=30, follow_redirects=True)
 provider_lock = threading.Lock()   # the sub/dub switch is a module setting in AnimDL
 PLAY_LOCK_WAIT = 20        # a play waits this long for the one before it, then answers 503
-PLAY_DEADLINE = 75         # and gives up on a source after this long (504); the gateway's own limit is longer
-play_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="play")
+PLAY_DEADLINE = 45         # and gives up on a source after this long (504); the gateway's own limit is longer
+BETTER_WAIT = 0.4          # with one good source in hand, how long a better one may still take
+WISHED_WAIT = 1.2          # the same while the source that last played, or one in HD, may still come
+HUNT_KEPT = 300            # the sources found after the answer can be asked for this long (/api/play/more)
+play_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="play")
 
 
 def provider_for(url, guest=False):
@@ -1146,22 +1340,111 @@ def _streams(module, url, pattern, episode, dub):
         provider_lock.release()
 
 
-def streams(url, episode, dub, guest=False):
-    """The episode's sources. The scraping runs on its own few threads with a time limit, so one source that
-    hangs costs its asker PLAY_DEADLINE and the next one PLAY_LOCK_WAIT, not every play from then on."""
+def _found(module, url, pattern, episode, dub, prefer):
+    """The episode's streams as they are found: a provider with find_sources (Miruro) gives each one as soon as it
+    has answered, best guess first; any other gives them all at the end."""
+    if hasattr(module, "find_sources"):
+        return module.find_sources(scrape, pattern.group(1), episode, kind="dub" if dub else "sub", prefer=prefer or None, most=MAX_SOURCES)
+    return iter(_streams(module, url, pattern, episode, dub))
+
+
+class Hunt:
+    """The search for one episode's sources, on its own thread: the player starts with the first good one while the
+    others are still being asked."""
+
+    def __init__(self, prefer=""):
+        self.id, self.born, self.prefer = secrets.token_urlsafe(9), time.monotonic(), prefer
+        self.streams, self.given, self.finished, self.stopped, self.error = [], 0, False, False, None
+        self.news = threading.Condition()
+
+    def run(self, look):
+        found = None
+        try:
+            if self.stopped:
+                return
+            found = look()
+            for s in found:
+                if self.stopped:
+                    return
+                if (isinstance(s, dict) and s.get("stream_url") and not s.get("audio_tracks")
+                        and urlsplit(str(s["stream_url"])).scheme in ("http", "https")):
+                    with self.news:
+                        self.streams.append({**s, "stream_url": str(s["stream_url"]), "quality": quality(s.get("quality"))})
+                        self.news.notify_all()
+                        if len(self.streams) >= MAX_SOURCES:
+                            return
+        except BaseException as e:   # noqa: BLE001 - raised again in the request that waits for it
+            self.error = e
+        finally:
+            with suppress(Exception):
+                if hasattr(found, "close"):
+                    found.close()
+            with self.news:
+                self.finished = True
+                self.news.notify_all()
+
+    def content(self):
+        """Nothing better is worth waiting for: the wished source is here, or the best guess in HD."""
+        if self.prefer and any(s.get("name") == self.prefer for s in self.streams):
+            return True
+        return not self.prefer and any(s.get("rank", 0) == 0 and (s["quality"] or 0) >= 720 for s in self.streams)
+
+    def first(self):
+        """The sources to start with: soon after the first good one, or none when there is none."""
+        with self.news:
+            if not self.news.wait_for(lambda: self.streams or self.finished, PLAY_DEADLINE):
+                self.stopped = True
+                raise Problem(504, "The source took too long to answer. Try again, or another source.")
+            if self.streams and not self.finished:
+                began = time.monotonic()
+                self.news.wait_for(lambda: self.finished or self.content(), BETTER_WAIT)
+                poor = max(s["quality"] or 0 for s in self.streams) < 720
+                if self.prefer or poor:
+                    self.news.wait_for(lambda: self.finished or self.content(), max(0, WISHED_WAIT - (time.monotonic() - began)))
+            if self.error is not None and not self.streams:
+                raise self.error
+            return self.take()
+
+    def rest(self):
+        """The ones found since, once the search is over."""
+        with self.news:
+            self.news.wait_for(lambda: self.finished, PLAY_DEADLINE)
+            return self.take()
+
+    def take(self):
+        found, self.given = self.streams[self.given:], len(self.streams)
+        return found
+
+
+hunts, hunts_lock = {}, threading.Lock()   # id -> a Hunt whose later sources nobody has asked for yet
+
+
+def hunt(url, episode, dub, guest=False, prefer=""):
+    """The search runs on its own few threads with a time limit, so one source that hangs costs its asker
+    PLAY_DEADLINE and the next one PLAY_LOCK_WAIT, not every play from then on."""
     pattern, module, _ = provider_for(url, guest)
-    job = play_pool.submit(_streams, module, url, pattern, episode, dub)
-    try:
-        found = job.result(timeout=PLAY_DEADLINE)
-    except FutureTimeout:
-        job.cancel()
-        raise Problem(504, "The source took too long to answer. Try again, or another source.") from None
-    usable = []
-    for s in found:
-        if (isinstance(s, dict) and s.get("stream_url") and not s.get("audio_tracks")
-                and urlsplit(str(s["stream_url"])).scheme in ("http", "https")):
-            usable.append({**s, "stream_url": str(s["stream_url"]), "quality": quality(s.get("quality"))})
-    return usable[:MAX_SOURCES]
+    h = Hunt(prefer)
+    play_pool.submit(h.run, lambda: _found(module, url, pattern, episode, dub, prefer))
+    return h
+
+
+def streams(url, episode, dub, guest=False, prefer=""):
+    """(the sources to start with, the Hunt that may still find more or None)."""
+    h = hunt(url, episode, dub, guest, prefer)
+    found = h.first()
+    if h.finished and h.given == len(h.streams):
+        return found, None
+    with hunts_lock:
+        for key in [k for k, old in hunts.items() if time.monotonic() - old.born > HUNT_KEPT]:
+            del hunts[key]
+        hunts[h.id] = h
+    return found, h
+
+
+def later_streams(key):
+    with hunts_lock:
+        h = hunts.pop(key, None)
+    return h.rest() if h else []
 
 
 # ---------------------------------------------------- guest link limits ----
@@ -1217,6 +1500,8 @@ def relay_end(visitor):
 
 relay = public_only(httpx.Limits(max_connections=64, max_keepalive_connections=16),
                     follow_redirects=True, timeout=httpx.Timeout(30, connect=10))
+REFUSED = (401, 403, 404, 410)
+MASTER_FRESH = 60          # a playlist fetched while its source was checked is passed on without asking again
 TEXT_LIMIT = 8 << 20       # a playlist or subtitle file bigger than this is not one
 MEDIA_URLS = 20000         # addresses one source may register (a 4-hour film in 2 s pieces, in five qualities)
 HOSTS_KEPT = 500           # hosts remembered as open or not; past this the oldest half is forgotten
@@ -1286,12 +1571,15 @@ def learn(stream):
     try:
         headers = {str(k): str(v) for k, v in (stream.get("headers") or {}).items()}
         url = stream["stream_url"]
-        for _ in range(2):               # a master playlist, then one of its variants
-            with relay.stream("GET", url, headers=headers, timeout=httpx.Timeout(10, connect=5)) as r:
-                if r.status_code >= 400:
-                    return
-                text = read_capped(r.iter_bytes(64 * 1024)).decode("utf-8", "replace").lstrip("\ufeff")
-                where = str(r.url)
+        for step in range(2):            # a master playlist, then one of its variants
+            if step == 0 and stream.get("master") and stream.get("master_url"):   # here since the source was checked
+                text, where = stream["master"].lstrip("\ufeff"), stream["master_url"]
+            else:
+                with relay.stream("GET", url, headers=headers, timeout=httpx.Timeout(10, connect=5)) as r:
+                    if r.status_code >= 400:
+                        return
+                    text = read_capped(r.iter_bytes(64 * 1024)).decode("utf-8", "replace").lstrip("\ufeff")
+                    where = str(r.url)
             if not text.startswith("#EXTM3U"):
                 return
             links = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")]
@@ -1307,26 +1595,72 @@ def learn(stream):
         learning.discard(host)
 
 
+def learn_hosts(streams):
+    for s in streams:
+        host = urlsplit(s["stream_url"]).netloc.lower()
+        if DIRECT and host not in direct_streams and host not in learning:
+            learning.add(host)
+            learner.submit(learn, s)
+
+
+MEDIA_ID, MEDIA_KEY = re.compile(r"[\w-]{12}"), re.compile(r"[\w-]{12}")
+
+
 class Media:
-    """One source of one episode: the addresses the player may ask for."""
+    """One source of one episode: the addresses the player may ask for. An address's key is made from the address,
+    so two copies of the server (during a deploy) never give one key to two addresses."""
 
     def __init__(self, stream):
         self.id = secrets.token_urlsafe(9)
         self.headers = {str(k): str(v) for k, v in (stream.get("headers") or {}).items()}
-        self.urls, self.reverse, self.subtitles = [], {}, set()
+        self.urls, self.unsaved, self.subtitles = {}, {}, set()
         self.host = urlsplit(stream["stream_url"]).netloc.lower()
         self.lock, self.touched = threading.Lock(), time.time()
+        self.master = None   # (address, playlist, where it came from, when): fetched while the source was checked
+        if stream.get("master") and stream.get("master_url"):
+            self.master = (stream["stream_url"], stream["master"], stream["master_url"], time.time())
+
+    @staticmethod
+    def key(url):
+        return base64.urlsafe_b64encode(hashlib.blake2b(url.encode("utf-8", "surrogatepass"), digest_size=9).digest()).decode()
 
     def register(self, url):
         if urlsplit(url).scheme not in ("http", "https"):
             raise ValueError("Unsupported media URL")
+        key = self.key(url)
         with self.lock:
-            if url not in self.reverse:
+            if key not in self.urls:
                 if len(self.urls) >= MEDIA_URLS:
                     raise ValueError("Too many addresses for one source")
-                self.reverse[url] = len(self.urls)
-                self.urls.append(url)
-            return f"/m/{self.id}/{self.reverse[url]}"
+                self.urls[key] = self.unsaved[key] = url
+        return f"/m/{self.id}/{key}"
+
+    # ---- kept in the database, so an episode goes on after a restart ----
+    def document(self):
+        with self.lock:
+            self.unsaved = {}
+            return {"headers": self.headers, "host": self.host, "urls": dict(self.urls), "subs": sorted(self.subtitles), "at": int(time.time())}
+
+    def save(self):
+        """Adds the addresses found since the last time to the stored copy."""
+        with self.lock:
+            new, self.unsaved = self.unsaved, {}
+        if new:
+            def add(doc):
+                if doc:   # not one that has been let go meanwhile
+                    doc["urls"].update(new)
+            if not stored("save", lambda: media_kv.change_one(self.id, add) or True):
+                with self.lock:
+                    self.unsaved = {**new, **self.unsaved}
+
+    @classmethod
+    def load(cls, key):
+        doc = stored("load", lambda: media_kv.get(key)) if MEDIA_ID.fullmatch(key) else None
+        if not isinstance(doc, dict) or time.time() - (doc.get("at") or 0) > MEDIA_STORED:
+            return None
+        m = cls({"stream_url": f"https://{doc['host']}/", "headers": doc["headers"]})
+        m.id, m.urls, m.subtitles = key, dict(doc["urls"]), set(doc["subs"])
+        return m
 
     def local(self, base, uri, suffix):
         """A playlist attribute's address made local; one that is not http(s) (a data: key, a DRM scheme) stays
@@ -1361,8 +1695,77 @@ class Media:
         return "\n".join(lines).encode()
 
 
-def add_source(stream):
-    """What the page needs to play one source, with every address made local."""
+def stored(what, do):
+    """The database's answer, or None: playback goes on from memory alone while it is away."""
+    if not DB.health():
+        return None
+    try:
+        return do()
+    except Exception as e:   # noqa: BLE001 - whatever it is, the picture matters more
+        log(f"[media] {what}: {type(e).__name__}: {str(e)[:120]}")
+        return None
+
+
+media_swept = 0.0
+
+
+def sweep_media():
+    """Now and then lets go of the stored sources nobody plays any more."""
+    global media_swept
+    if time.time() - media_swept < 600:
+        return
+    media_swept = time.time()
+
+    def go():
+        if DB.enabled:
+            with DB.conn() as c:
+                c.execute("delete from media where updated_at < now() - make_interval(secs => %s) or key in "
+                          "(select key from media order by updated_at desc offset %s)", (MEDIA_STORED, MEDIA_ROWS))
+        else:
+            newest = sorted(media_kv.all().items(), key=lambda kv: -kv[1]["at"])
+            for n, (key, doc) in enumerate(newest):
+                if n >= MEDIA_ROWS or time.time() - doc["at"] > MEDIA_STORED:
+                    media_kv.delete(key)
+    stored("sweep", go)
+
+
+def keep_media(m):
+    now = time.time()
+    with media_lock:
+        for key in [k for k, v in media.items() if now - v.touched > MEDIA_IDLE]:
+            del media[key]
+        while len(media) >= MEDIA_KEPT:
+            del media[min(media, key=lambda k: media[k].touched)]
+        return media.setdefault(m.id, m)
+
+
+def find_media(source, key=None):
+    """The source, from memory or (after a restart, or when a copy of this server beside it made it) the database."""
+    m = media.get(source)
+    if m and (key is None or key in m.urls):
+        return m
+    if not MEDIA_ID.fullmatch(source) or not (key and MEDIA_KEY.fullmatch(key)):
+        return None
+    kept = Media.load(source)
+    if not kept:
+        return m
+    m = keep_media(kept)
+    if m is not kept:   # an address another copy of the server added
+        with m.lock:
+            m.urls = {**kept.urls, **m.urls}
+    return m
+
+
+def add_sources(streams):
+    """What the page needs to play these sources, with every address made local."""
+    made = [make_source(s) for s in streams]
+    if made:
+        stored("new", lambda: media_kv.put_many({m.id: m.document() for m, _ in made}))
+        sweep_media()
+    return [source for _, source in made]
+
+
+def make_source(stream):
     m = Media(stream)
     path = urlsplit(stream["stream_url"]).path.lower()
     tracks = []
@@ -1379,17 +1782,12 @@ def add_source(stream):
         "url": m.register(stream["stream_url"]),
         "hls": bool(stream.get("hls_segment_extensions") or path.endswith(".m3u8")),
         "quality": quality(stream.get("quality")),
+        "name": _text(str(stream.get("name") or ""), 80),   # the same on every episode, so the page can ask for it again
         "label": str(stream.get("title") or "")[:80],
         "subtitle_tracks": tracks,
     }
-    now = time.time()
-    with media_lock:
-        for key in [k for k, v in media.items() if now - v.touched > MEDIA_IDLE]:
-            del media[key]
-        while len(media) >= MEDIA_KEPT:
-            del media[min(media, key=lambda k: media[k].touched)]
-        media[m.id] = m
-    return source
+    keep_media(m)
+    return m, source
 
 
 MEDIA_TYPES = {"application/octet-stream", "application/mp4", "application/vnd.apple.mpegurl", "application/x-mpegurl",
@@ -1623,19 +2021,22 @@ html.tv #player.tvlift .libassjs-canvas, html.tv #player.tvopts .libassjs-canvas
         else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
     });
     document.addEventListener('fullscreenchange', () => icon(full, document.fullscreenElement ? 'shrink' : 'fill'));
-    // Subtitles start off in AnimDL's player; here the English track starts on.
-    let chosen = false;
-    captions.addEventListener('change', () => { chosen = true; });
+    // Subtitles start off in AnimDL's player; here the English track starts on. A choice made by hand (a language, or
+    // off) is kept for what plays next in this window.
+    let wish = null, waits = [];
+    captions.addEventListener('change', () => {
+        const track = tracks[Number(captions.value)];
+        wish = captions.value === 'off' ? {off: true} : track ? {label: track.label, language: track.language || ''} : wish;
+    });
     const plain = track => !/forced|sign|song/i.test(track.label || '');
     const english = track => /^en/i.test(track.language || '') || /english/i.test(track.label || '');
     function pick() {
-        if (chosen || selectedTrack !== 'off') return;
+        if (selectedTrack !== 'off' || wish?.off) return;
         const shown = tracks.filter(track => !track.option.hidden);
-        const track = shown.find(t => english(t) && plain(t)) || shown.find(english);
+        const track = (wish && (shown.find(t => t.label === wish.label) || shown.find(t => wish.language && t.language === wish.language && plain(t))))
+            || shown.find(t => english(t) && plain(t)) || shown.find(english);
         if (track) selectTrack(String(tracks.indexOf(track)));
     }
-    pick();
-    for (const wait of [1500, 4000, 9000]) setTimeout(pick, wait);
 
     // Direct play: some video segments come straight from the CDN, not through the site. If this
     // browser cannot get one (network, blocker, the CDN changed its mind), play the same source
@@ -1643,29 +2044,34 @@ html.tv #player.tvlift .libassjs-canvas, html.tv #player.tvopts .libassjs-canvas
     let relayed = false;
     const viaSite = href => { const u = new URL(href, location.href); u.searchParams.set('relay', '1'); return u.href; };
     const offSite = url => { try { return new URL(url, location.href).origin !== location.origin; } catch { return false; } };
-    if (typeof hls !== 'undefined' && hls) {
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-            if (relayed || !hls.url || !offSite(data.frag?.url || data.context?.url || data.url || '')) return;
+    const begun = mine => {
+        for (const w of waits) clearTimeout(w);
+        waits = [0, 1500, 4000, 9000].map(ms => setTimeout(pick, ms));
+        relayed = false;
+        if (!mine) return;
+        mine.on(Hls.Events.ERROR, (_event, data) => {
+            if (relayed || mine !== hls || !mine.url || !offSite(data.frag?.url || data.context?.url || data.url || '')) return;
             relayed = true;
             const at = video.currentTime, playing = !video.paused;
-            hls.once(Hls.Events.MANIFEST_PARSED, () => {
+            mine.once(Hls.Events.MANIFEST_PARSED, () => {
                 if (at > 0) video.currentTime = at;
                 if (playing) video.play().catch(() => {});
             });
-            hls.loadSource(viaSite(hls.url));
+            mine.loadSource(viaSite(mine.url));
         });
-    } else {
-        // Safari's own HLS: a media error, seen before the player's handler reports it, retries through the site.
-        window.addEventListener('error', event => {
-            if (event.target !== video || relayed || !video.currentSrc || offSite(video.currentSrc)) return;
-            relayed = true;
-            event.stopImmediatePropagation();
-            const at = video.currentTime;
-            video.src = viaSite(video.currentSrc);
-            if (at > 0) video.addEventListener('loadedmetadata', () => { video.currentTime = at; }, {once: true});
-            video.play().catch(() => {});
-        }, true);
-    }
+    };
+    player.addEventListener('mediaload', event => begun(event.detail.hls));
+    if (hls || video.currentSrc) begun(hls);   // given in the address: it started before this script
+    // Safari's own HLS: a media error, seen before the player's handler reports it, retries through the site.
+    window.addEventListener('error', event => {
+        if (event.target !== video || hls || relayed || !video.currentSrc || offSite(video.currentSrc)) return;
+        relayed = true;
+        event.stopImmediatePropagation();
+        const at = video.currentTime;
+        video.src = viaSite(video.currentSrc);
+        if (at > 0) video.addEventListener('loadedmetadata', () => { video.currentTime = at; }, {once: true});
+        video.play().catch(() => {});
+    }, true);
 })();
 </script>
 </html>"""
@@ -1676,12 +2082,15 @@ html.tv #player.tvlift .libassjs-canvas, html.tv #player.tvopts .libassjs-canvas
 PLAYER_GUARD = """<script>
 (() => {
     const ours = v => { try { const u = new URL(v, location.href); return u.origin === location.origin && u.pathname.startsWith('/m/'); } catch { return false; } };
+    // The player asks this for everything it is given to play, by address or by the page around it.
+    window.mediaAllowed = media => {
+        const tracks = media.subtitle_tracks?.length ? media.subtitle_tracks : media.subtitles || [];
+        return ours(media.url) && !media.heartbeat && Array.isArray(tracks) && tracks.every(t => ours(typeof t === 'string' ? t : t?.url));
+    };
     let ok = false;
     try {
         const fragment = decodeURIComponent(location.hash.slice(1));
-        const media = fragment.startsWith('{') ? JSON.parse(fragment) : {url: fragment};
-        const tracks = media.subtitle_tracks?.length ? media.subtitle_tracks : media.subtitles || [];
-        ok = ours(media.url) && !media.heartbeat && Array.isArray(tracks) && tracks.every(t => ours(typeof t === 'string' ? t : t?.url));
+        ok = window.mediaAllowed(fragment.startsWith('{') ? JSON.parse(fragment) : {url: fragment});
     } catch {}
     if (!ok && location.hash) history.replaceState(null, '', location.pathname + location.search);
 })();
@@ -1918,7 +2327,7 @@ class Server(ThreadingHTTPServer):
 # Headers that only a request through the tunnel carries (Cloudflare's, and the gateway's X-Forwarded-*).
 LOCAL_NEVER = ("Cf-Connecting-IP", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Sphere-Auth")
 # Routes whose GET does work (searches a source, takes a source slot): never for a page on another site.
-SIDE_EFFECT_GETS = ("/api/match", "/api/episodes", "/api/play", "/api/skips")
+SIDE_EFFECT_GETS = ("/api/match", "/api/episodes", "/api/play", "/api/play/more", "/api/skips")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2170,6 +2579,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem(400, "Unknown show")
                 return self.json(200, mark_watched(media_id, episode))
             if path == "/api/progress":
+                if "events" in data:
+                    return self.json(200, {"entries": save_events(data["events"])})
                 return self.json(200, {"saved": save_progress(data.get("entries"))})
             if path == "/api/pick":
                 media_id, url = data.get("id"), data.get("url")
@@ -2218,7 +2629,7 @@ class Handler(BaseHTTPRequestHandler):
             # The owner's own progress: a guest link has none here (its page keeps its own on the device).
             if guest:
                 return self.json(200, {"entries": {}, "writable": False})
-            return self.json(200, {"entries": load_progress(), "writable": not (local and not server.trust_loopback)})
+            return self.json(200, {"entries": load_progress(one("key") or None), "writable": not (local and not server.trust_loopback)})
         if path == "/api/stats":
             if guest:
                 return self.json(403, {"error": "Not for guest links."})
@@ -2267,7 +2678,7 @@ class Handler(BaseHTTPRequestHandler):
             spend(2, ("episodes", one("url")), 600)
             return self.json(200, {"episodes": episodes(one("url"), guest)})
         if path == "/api/play":
-            episode, dub = number(one("ep")), one("dub") == "1"
+            episode, dub, prefer = number(one("ep")), one("dub") == "1", _text(one("prefer"), 80)
             pattern, _, provider = provider_for(one("url"), guest)   # refused before it counts against the visitor
             shown = pattern.group(0)[:200]
             if guest:
@@ -2275,7 +2686,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if guest:
                     spend(4)
-                found = streams(one("url"), episode, dub, guest)
+                found, hunting = streams(one("url"), episode, dub, guest, prefer)
             except Problem as e:
                 if e.status == 504:
                     count_play(provider, "timeout")
@@ -2289,27 +2700,34 @@ class Handler(BaseHTTPRequestHandler):
             count_play(provider, "ok" if found else "none")
             if not found:
                 raise Problem(404, f"No {'dubbed ' if dub else ''}stream was found for episode {episode}.")
-            log(f"[play] {shown} episode {episode}{' dub' if dub else ''}: {len(found)} source(s)")
+            log(f"[play] {shown} episode {episode}{' dub' if dub else ''}: {len(found)} source(s){' so far' if hunting else ''}")
             # At the same quality, a source whose video went straight to the browser last time comes first, unless
             # it would mean no subtitles (the direct ones seen so far have none and nothing burned in).
             def goes_direct(s):
                 return bool(direct_streams.get(urlsplit(s["stream_url"]).netloc.lower()) and (dub or s.get("subtitle")))
-            found.sort(key=lambda s: (-(s.get("quality") or 0), not goes_direct(s)))
-            for s in found:
-                host = urlsplit(s["stream_url"]).netloc.lower()
-                if DIRECT and host not in direct_streams and host not in learning:
-                    learning.add(host)
-                    learner.submit(learn, s)
-            return self.json(200, {"episode": episode, "sources": [add_source(s) for s in found]})
+            found.sort(key=lambda s: (not prefer or s.get("name") != prefer, -(s.get("quality") or 0), not goes_direct(s), s.get("rank", 0)))
+            learn_hosts(found)
+            return self.json(200, {"episode": episode, "sources": add_sources(found), **({"more": hunting.id} if hunting else {})})
+        if path == "/api/play/more":   # the sources that answered after the first ones were given out
+            found = later_streams(one("id"))
+            learn_hosts(found)
+            return self.json(200, {"sources": add_sources(found)})
         return self.json(404, {"error": "Not found"})
 
+    def playlist(self, m, text, base, relay_only):
+        body = m.playlist(text.lstrip("\ufeff"), base, relay_only)
+        m.save()   # before the player knows these addresses: it may ask for them from the next copy of this server
+        return self.send(200, body, "application/vnd.apple.mpegurl", MEDIA_CSP)
+
     def media(self, path, relay_only=False):
-        _, _, source, index = path.split("/", 3) if path.count("/") == 3 else ("", "", "", "")
-        m = media.get(source)
-        if not m or not digits(index, 6) or int(index) >= len(m.urls):
+        _, _, source, key = path.split("/", 3) if path.count("/") == 3 else ("", "", "", "")
+        m = find_media(source, key)
+        target = m.urls.get(key) if m else None
+        if not target:
             return self.send(404, "Not found", extra=MEDIA_CSP)
         m.touched = time.time()
-        target = m.urls[int(index)]
+        if m.master and m.master[0] == target and time.time() - m.master[3] < MASTER_FRESH:
+            return self.playlist(m, m.master[1], m.master[2], relay_only)
         headers = {**m.headers, "Accept-Encoding": "identity"}
         if self.headers.get("Range"):
             headers["Range"] = self.headers["Range"]
@@ -2317,7 +2735,9 @@ class Handler(BaseHTTPRequestHandler):
             with relay.stream("GET", target, headers=headers) as upstream:
                 count_relay(urlsplit(target).netloc.lower(), upstream.status_code < 400)
                 if upstream.status_code >= 400:
-                    return self.send(502, "Media source unavailable", extra=MEDIA_CSP)
+                    # Refused or gone (an address that has run out): 410 tells the player not to ask again and to
+                    # change to another source at once. Anything else may pass, so it tries for a while.
+                    return self.send(410 if upstream.status_code in REFUSED else 502, "Media source unavailable", extra=MEDIA_CSP)
                 chunks = upstream.iter_bytes(64 * 1024)
                 first = next(chunks, b"")
                 is_subtitle = target in m.subtitles
@@ -2325,8 +2745,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = read_capped(chunks, first)
                     if is_subtitle:
                         return self.send(200, data, "text/plain; charset=utf-8", {"Cache-Control": "private, max-age=3600", **MEDIA_CSP})
-                    text = data.decode("utf-8", "replace").lstrip("﻿")
-                    return self.send(200, m.playlist(text, str(upstream.url), relay_only), "application/vnd.apple.mpegurl", MEDIA_CSP)
+                    return self.playlist(m, data.decode("utf-8", "replace"), str(upstream.url), relay_only)
                 extra = {**HEADERS, **MEDIA_CSP, "Content-Type": sniff(first, upstream.headers.get("content-type")),
                          "Cache-Control": "private, max-age=3600"}
                 for key in ("Content-Range", "Accept-Ranges"):

@@ -61,8 +61,14 @@ Fire TV wrapper app.
 
 **Watching**
 
-- Sub or dub, with AnimDL's sources for the episode sorted by quality (up to six), and the next
-  source one click away if one fails.
+- Sub or dub. The episode starts with the first good source while the others are still being looked
+  for (four at a time); a click takes the next one.
+- **A source that fails or hangs is replaced by itself**, at the same second, up to asking for new
+  addresses once. A lost connection is waited for instead.
+- **Fullscreen, volume, speed and subtitle choice stay** from one episode or source to the next: the
+  player is loaded once.
+- **An episode survives a restart or deploy of the server**: the sources being played are kept in the
+  database for a day.
 - English subtitles start on (a plain track before "signs and songs" tracks); styled ASS subtitles
   are rendered in WebAssembly.
 - Fullscreen with landscape lock on phones; on an iPhone, where only a bare video can go fullscreen,
@@ -73,8 +79,9 @@ Fire TV wrapper app.
 - **Progress to AniList**: passing 85 % of an episode moves your AniList progress up to it (never
   down); a finished show becomes Completed.
 - **The same progress on every device**: where you stopped, the episodes you watched and sub or dub
-  are kept on the server, so a show stopped on the phone resumes on the TV (per show, the newest copy
-  wins). A guest link keeps its progress on its own device.
+  are kept on the server, so a show stopped on the phone resumes on the TV. Pages report what
+  happened, not their copy of the state, and the server merges it: every episode keeps its place and
+  a device that slept for a week undoes nothing. A guest link keeps its progress on its own device.
 - **The next episode starts at once**: its sources are fetched in the last three minutes of the one
   playing; if they no longer play, fresh ones are fetched.
 - **Skip intro, ending and recap** from [AniSkip](https://aniskip.com)'s times, shown only when they
@@ -106,7 +113,7 @@ flowchart LR
     D -->|PublicOnly client| P[Anime sources]
     S -->|/m/... relay<br/>PublicOnly client| C[Stream CDNs]
     V -.->|direct play:<br/>open-CORS segments| C
-    S --> DB[(PostgreSQL<br/>art cache, access list,<br/>progress, picks)]
+    S --> DB[(PostgreSQL<br/>art cache, access list,<br/>progress, picks,<br/>sources in play)]
     S -->|skip times| SK[AniSkip]
 ```
 
@@ -117,9 +124,10 @@ flowchart LR
 2. **Match.** `/api/match` finds the AnimDL show for an AniList id: exactly by AniList id where the
    provider lists it (AnimDL's default provider, Miruro, does), else by title. The titles always
    come from AniList, never from the request. Matches are cached for six hours.
-3. **Play.** `/api/play` asks AnimDL for the episode's streams (at most 75 s, then 504) and registers
-   each source's addresses. The page plays `/player.html#<source>`, and every playlist line,
-   key and subtitle becomes a local `/m/<source>/<n>` address.
+3. **Play.** `/api/play` asks AnimDL for the episode's streams and answers with the first good one (at
+   most 45 s, then 504); `/api/play/more` gives the others. Each source's addresses are registered, and
+   every playlist line, key and subtitle becomes a local `/m/<source>/<key>` address. The page hands
+   one source after another to the player in its frame.
 4. **Relay.** `/m/...` fetches the registered address with the source's headers and streams it back.
    Playlists are rewritten on the fly; segments from open-CORS CDNs are left pointing at the CDN.
 
@@ -261,15 +269,17 @@ lists 1 min).
 | GET | `/api/watching[?refresh=1]` | owner | Continue watching; `"readonly": true` for a browser on this machine. |
 | GET | `/api/match?id=` | signed in | The AnimDL show for an AniList id, plus up to 20 candidates. |
 | GET | `/api/episodes?url=` | signed in | Episode numbers for an AnimDL show address. |
-| GET | `/api/play?url=&ep=[&dub=1]` | signed in | The episode's sources, with local addresses. |
+| GET | `/api/play?url=&ep=[&dub=1][&prefer=]` | signed in | The episode's first good sources, with local addresses; `prefer` is the name of the one wanted first. `more`: an id for the rest. |
+| GET | `/api/play/more?id=` | signed in | The sources found after that answer. |
 | POST | `/api/watched` | owner | `{"id": <AniList id>, "ep": <episode>}`: move AniList progress up. |
 | GET | `/api/skips?id=&ep=` | signed in | Opening, ending and recap times from AniSkip (empty when it has none or does not answer). |
-| GET | `/api/progress` | owner | Watch progress per show, and `writable` (guests: empty, not writable). |
-| POST | `/api/progress` | owner | `{"entries": {key: entry}}`, up to 20 shows; each is kept when newer than the copy here. |
+| GET | `/api/progress[?key=]` | owner | Watch progress of every show or one, and `writable` (guests: empty, not writable). |
+| POST | `/api/progress` | owner | `{"events": [...]}`, up to 50: an episode was opened or played to a place, something about the show, the show was removed. Answers with those shows as they are now. (`{"entries": ...}` from pages loaded before December 2026 is merged too.) |
 | POST | `/api/pick` | owner | `{"id", "url", "name"}`: use this AnimDL show for an AniList id (`"url": null` goes back to the automatic match). |
 | GET | `/api/stats` | owner | Since the start: extractions per provider (ok, none, timeout, error) and relay results per host. |
 
-Errors are `{"error": "..."}`; 429 and 503 carry `Retry-After`. `/api/match`, `/api/episodes`,
+Errors are `{"error": "..."}`; 429 and 503 carry `Retry-After`. Every answer of this server has
+`X-Answered-By: anime`, so the page can tell its 502 and 504 (final) from those of a proxy during a restart. `/api/match`, `/api/episodes`,
 `/api/play` and `/api/skips` refuse `HEAD` (405), because they do real work at the source.
 
 </details>
@@ -327,18 +337,20 @@ Over a limit the answer is 429 with `Retry-After`. The owner is never counted.
   and the connection closed; POST bodies are at most 4 KB of JSON. On Windows the port is taken
   exclusively, so a second copy cannot start on it.
 - **Time limits.** A play waits at most 20 s for the one before it (503) and gives up on a source
-  after 75 s (504). If the whole process freezes for 10 s, every thread's stack is written to the log.
+  after 45 s (504). If the whole process freezes for 10 s, every thread's stack is written to the log.
 
 ## Data and storage
 
-With PostgreSQL configured, the data lives in four key-value tables (one row per key, a `jsonb`
+With PostgreSQL configured, the data lives in six key-value tables (one row per key, a `jsonb`
 value), created at start under an advisory lock:
 
 | Table | Key | Value |
 | --- | --- | --- |
 | `art` | AniList id | `[checked at, picture URL]` |
 | `settings` | `access` | `{"allowed_ids": [...]}` |
-| `progress` | `a:<AniList id>` or `u:<AnimDL address>` | Where the owner stopped in that show, or `{"gone": true}` for a removed one (the newest 300 are kept; removals for 90 days). |
+| `watch` | `a:<AniList id>` or `u:<AnimDL address>` | The owner's progress in that show as [`watch_state.py`](watch_state.py) keeps it (the newest 300; removals for 90 days). |
+| `progress` | the same | The same in the form of before December 2026, written in the same transaction, so that version can be put back and goes on from there. When it wrote last, its changes are taken in on the next read. |
+| `media` | source id | The addresses of a source being played (one day, the newest 400). |
 | `picks` | AniList id | `{"url", "name", "at"}`: the AnimDL show picked by hand. |
 
 The art cache, access list and picks have a fallback (the art cache works from fresh lookups only;
@@ -347,7 +359,7 @@ their own copy of the progress, so a database outage never takes the site down. 
 is shared with other sites; change it in one place and copy it.
 
 Without a database (`SPHERE_PG=off`, or no URL configured), the same data lives in `art.json` and
-`access.json` in the data folder (and `progress.json`, `picks.json`). `--import-legacy <dir>` moves those files into PostgreSQL: rows
+`access.json` in the data folder (and `watch.json`, `progress.json`, `picks.json`, `media.json`). `--import-legacy <dir>` moves those files into PostgreSQL: rows
 changed in the database after the file was written are kept, every document is read back, and the
 file is renamed `*.before-postgres.json`. After that, the server refuses to fall back to JSON.
 
@@ -360,9 +372,21 @@ scripts gzipped once each).
 python -m unittest discover -s tests -v
 ```
 
-The 38 tests use throwaway stand-ins for the data folder, the gateway's key and config, and the
+The tests use throwaway stand-ins for the data folder, the gateway's key and config, and the
 AniList proxy service, and touch no network and no database. Run them before a deploy: they cover
 who gets in, what a guest may do, what may be fetched, and the limits.
+
+More, each run by hand:
+
+```sh
+<python with playwright> tests/browser/run.py -v       # the real page, player and server against a recorded source page and fake CDNs
+<python with playwright> tests/browser/measure.py      # how long from pressing an episode to the picture
+SPHERE_TEST_DATABASE_URL=<throwaway db> python tests/progress_db.py    # progress and stored sources in PostgreSQL
+SPHERE_TEST_DATABASE_URL=<throwaway db> python tests/errors_db.py
+```
+
+The rules for progress are the examples in [`tests/progress-vectors.json`](tests/progress-vectors.json); change a rule
+there first.
 
 ### Dependencies
 
@@ -378,6 +402,7 @@ Run `pip-compile` (pip-tools) under Python 3.13.
 
 ### Shared files
 
+`watch_state.py`, `tests/test_watch_state.py` and `tests/progress-vectors.json` are the same files in west.
 `sphere_auth.py`, `sphere_kit.py` and `web/tv.js` are generated from the gateway repository's
 `clients/` folder and checked against it there; change them in that repository, not here.
 [`.gitattributes`](.gitattributes) keeps every file byte for byte (`-text`) for that check and so

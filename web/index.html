@@ -684,67 +684,162 @@ const write = (k, v) => { if (k === LIB) libCache = v; try { localStorage.setIte
 const library = () => (libCache ??= read(LIB, {}));
 addEventListener('storage', e => { if (e.key === LIB || e.key === null) libCache = null; });
 const keyOf = show => show.id ? `a:${show.id}` : `u:${show.url}`;
-function remember(show, change) {
-    const all = {...library()}, key = keyOf(show), old = all[key] || {};
-    all[key] = {seen: [], ...old, id: show.id || null, url: show.url || old.url || null, name: show.name, cover: show.cover || old.cover || '', banner: show.info?.banner || old.banner || '', ...change, updated: Date.now()};
-    write(LIB, Object.fromEntries(Object.entries(all).sort((a, b) => b[1].updated - a[1].updated).slice(0, 80)));
-    queuePush(key);
-}
-function forget(key) { const all = {...library()}; delete all[key]; write(LIB, all); const g = read(GONE, {}); g[key] = Date.now(); write(GONE, g); queuePush(key); }
+const keepLib = lib => write(LIB, Object.fromEntries(Object.entries(lib).sort((a, b) => b[1].updated - a[1].updated).slice(0, 80)));
 
-// ---------- the same progress on every device ----------
-// The server keeps a copy of the library (the owner's, not a guest link's). This device sends what changed, at most
-// every 10 s and when the page is put away, and takes the server's copy of a show when it is newer than its own.
-// A show removed here is remembered as removed (GONE) for a while, so another device does not bring it back.
-const GONE = 'anime.gone', SYNC_KEY = /^(a:\d{1,9}|u:https?:\/\/[^\s\x00-\x1f\x7f]{1,400})$/;
-let syncWritable = false, syncAt = 0, syncLoad = null, pushTimer = 0;
-const pushKeys = new Set();
-function queuePush(key) { if (!SYNC_KEY.test(key)) return; pushKeys.add(key); if (syncWritable && !pushTimer) pushTimer = setTimeout(pushProgress, 10000); }
-function pushProgress(keepalive = false) {
-    clearTimeout(pushTimer); pushTimer = 0;
-    if (!syncWritable || !pushKeys.size) return;
-    const lib = library(), gone = read(GONE, {}), keys = [...pushKeys];
-    pushKeys.clear();
-    for (let i = 0; i < keys.length; i += 20) {
-        const entries = {};
-        for (const k of keys.slice(i, i + 20)) { if (lib[k]?.updated) entries[k] = lib[k]; else if (gone[k]) entries[k] = {gone: true, updated: gone[k]}; }
-        if (!Object.keys(entries).length) continue;
-        fetch('/api/progress', {method: 'POST', keepalive, headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify({entries})})
-            .then(r => { if (!r.ok && r.status !== 400) throw new Error(); })
-            .catch(() => { for (const k of Object.keys(entries)) pushKeys.add(k); if (!pushTimer) pushTimer = setTimeout(pushProgress, 60000); });
-    }
+// ---------- progress, the same on every device ----------
+// The owner's progress lives on the server. A page sends events (an episode was opened, played to here, a show was
+// removed), never its own copy, and gets the merged state back: the rules are in watch_state.py. What it did itself
+// it also writes into its own copy at once, so the page is right without waiting; a guest link has only that copy.
+const DONE_AT = 0.85, OUT = 'anime.out.', SYNC_KEY = /^(a:\d{1,9}|u:https?:\/\/[^\s\x00-\x1f\x7f]{1,400})$/;
+const finished = (t, d) => d > 0 && t / d >= DONE_AT;
+// A sitting: one episode opened once in this page. Its reports are counted, so a late or repeated one does no harm.
+const newSitting = (key, ep) => ({key, ep, sid: Date.now().toString(36) + Math.random().toString(36).slice(2, 10), n: 0, done: false});
+function facts(show, more) {
+    const eps = show.episodes, f = {id: show.id || undefined, url: show.url || undefined, name: show.name, cover: show.cover || undefined,
+        banner: show.info?.banner || undefined, dub: Boolean(show.dub), out: eps?.length ? eps[eps.length - 1] : undefined, ...more};
+    return f;
 }
-function pullProgress(force = false) {
-    if (syncLoad) return syncLoad;
-    if (!force && Date.now() - syncAt < 60_000) return Promise.resolve();
-    syncAt = Date.now();
-    return syncLoad = api('/api/progress').then(d => {
-        syncWritable = Boolean(d.writable);
-        const lib = {...library()}, gone = read(GONE, {}), theirs = d.entries || {};
-        let changed = false;
-        for (const [k, e] of Object.entries(theirs)) {
-            if (!e?.updated) continue;
-            const mine = Math.max(lib[k]?.updated || 0, gone[k] || 0);
-            if (e.updated > mine) {
-                if (e.gone) { if (lib[k]) { delete lib[k]; changed = true; } gone[k] = e.updated; }
-                else { lib[k] = e; delete gone[k]; changed = true; }
-            } else if (e.updated < mine) pushKeys.add(k);
+function keep(show, change, at) {
+    const all = {...library()}, key = keyOf(show), old = all[key] || {}, f = facts(show, {});
+    for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k];
+    delete f.out;
+    all[key] = {seen: [], id: null, url: null, cover: '', banner: '', ...old, ...f, ...change, updated: at ? Date.now() : old.updated || Date.now()};
+    keepLib(all);
+}
+// An episode was opened: nothing is said about its place.
+function noteOpen(show, sitting) {
+    const old = library()[show.key] || {}, [time, duration] = old.places?.[show.episode] || (old.ep === show.episode ? [old.time || 0, old.duration || 0] : [0, 0]);
+    keep(show, {ep: show.episode, time, duration, caught: undefined}, true);
+    report({key: show.key, do: 'open', ep: show.episode, sid: sitting.sid, n: ++sitting.n, show: facts(show)});
+}
+// Where playback is. Returns whether the episode counts as watched.
+function notePlay(show, sitting, t, d, ended = false) {
+    const ep = show.episode, old = library()[show.key] || {}, places = {...old.places}, change = {places};
+    if (ended || finished(t, d)) sitting.done = true;
+    if (sitting.done) {
+        const next = show.episodes?.[show.episodes.indexOf(ep) + 1];
+        delete places[ep];
+        change.seen = [...new Set([...(old.seen || []), ep])];
+        Object.assign(change, next != null ? {ep: next, time: places[next]?.[0] || 0, duration: places[next]?.[1] || 0} : {ep: Math.floor(ep) + 1, time: 0, duration: 0, caught: true});
+    } else { places[ep] = [t, d]; Object.assign(change, {ep, time: t, duration: d, caught: undefined}); }
+    keep(show, change, true);
+    report({key: show.key, do: 'play', ep, t, d, ended, sid: sitting.sid, n: ++sitting.n, show: facts(show)});
+    return sitting.done;
+}
+// Something about the show itself (audio, the source that played, its AnimDL page). Not a sign of watching it.
+function noteFact(show, change) {
+    if (library()[show.key]) keep(show, change);
+    report({key: show.key, do: 'set', show: change});
+}
+function forget(keys) {
+    const all = {...library()};
+    for (const key of keys) { delete all[key]; report({key, do: 'gone'}); }
+    write(LIB, all);
+}
+
+// Reports wait in localStorage until the server has answered for them, also over a closed page. They go out every
+// 10 s, and at once when the page is put away. Only the newest of a sitting waits, plus the one that finished it.
+let writable = null, sendTimer = 0, sending = null, pulls = new Map();   // writable: null until the server has said
+const touched = new Map(), mineOut = new Map();   // show -> when something was last reported; waiting where storage is refused
+const outAll = () => {
+    const out = [...mineOut];
+    try {
+        for (const k of Object.keys(localStorage)) if (k.startsWith(OUT)) {
+            const v = read(k, null);
+            if (v?.event && Date.now() - v.at < 30 * 86_400_000) out.push([k, v]); else localStorage.removeItem(k);
         }
-        for (const k of [...Object.keys(lib), ...Object.keys(gone)]) if (!theirs[k] && SYNC_KEY.test(k)) pushKeys.add(k);
-        const old = Date.now() - 90 * 86_400_000;
-        for (const k of Object.keys(gone)) if (gone[k] < old) { delete gone[k]; pushKeys.delete(k); }
-        write(GONE, gone);
-        if (changed) { write(LIB, Object.fromEntries(Object.entries(lib).sort((a, b) => b[1].updated - a[1].updated).slice(0, 80))); afterSync(); }
-        pushProgress();
-    }).catch(() => {}).finally(() => { syncLoad = null; });
+    } catch {}
+    return out.sort((a, b) => a[1].at - b[1].at || (a[1].event.n || 0) - (b[1].event.n || 0));
+};
+const outDrop = k => { mineOut.delete(k); try { localStorage.removeItem(k); } catch {} };
+const isEnd = e => e.do === 'play' && (e.ended || finished(e.t, e.d));
+let outCount = 0;
+function report(event) {
+    if (!SYNC_KEY.test(event.key)) return;
+    touched.set(event.key, Date.now());
+    if (writable === false) return;
+    if (event.sid) for (const [k, v] of outAll()) if (v.event.sid === event.sid && (!isEnd(v.event) || isEnd(event))) outDrop(k);
+    const k = `${OUT}${event.sid || Date.now().toString(36) + Math.random().toString(36).slice(2, 8)}.${event.n || ++outCount}`, v = {event, at: Date.now()};
+    try { localStorage.setItem(k, JSON.stringify(v)); } catch { mineOut.set(k, v); }
+    sendTimer ||= setTimeout(sendOut, 10_000);
+}
+const waiting = key => outAll().some(([, v]) => v.event.key === key);
+function sendOut(leaving = false) {
+    clearTimeout(sendTimer); sendTimer = 0;
+    if (!writable) return Promise.resolve();
+    if (sending && !leaving) return sending;
+    // A page put away may send up to 64 KB: the newest go first then, the others next time.
+    const all = outAll(), batch = leaving ? all.slice(-20) : all.slice(0, 50);
+    if (!batch.length) return Promise.resolve();
+    const began = Date.now(), body = JSON.stringify({events: batch.map(([, v]) => ({...v.event, age: Math.max(0, began - v.at)}))});
+    const run = fetch('/api/progress', {method: 'POST', keepalive: leaving, headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body,
+        ...(leaving ? {} : {signal: AbortSignal.timeout?.(15_000)})}).then(async r => {
+        if (!r.ok && ![400, 413].includes(r.status)) throw new Error();   // those two would never be taken
+        const d = r.ok ? await r.json() : {};
+        for (const [k] of batch) outDrop(k);
+        take(d.entries || {}, began);
+        if (outAll().length) sendTimer ||= setTimeout(sendOut, all.length > batch.length ? 0 : 10_000);
+    }).catch(() => { sendTimer ||= setTimeout(sendOut, 60_000); });
+    if (leaving) return run;
+    return sending = run.finally(() => { sending = null; });
+}
+// The server's state of these shows, asked for at `since`. A show this page has reported on meanwhile keeps its own
+// copy until the answer to that report comes. all: these are every show there is, so others here were removed.
+function take(entries, since, all = false) {
+    const lib = {...library()}, busy = new Set(outAll().map(([, v]) => v.event.key));
+    const mayTake = k => !busy.has(k) && !((touched.get(k) || 0) > since);
+    let changed = false;
+    for (const [k, e] of Object.entries(entries)) {
+        if (!mayTake(k) || !e?.updated) continue;
+        if (!writable && (lib[k]?.updated || 0) >= e.updated) continue;   // this page may only look: the newer copy counts
+        if (e.gone) { if (lib[k] && writable) { delete lib[k]; changed = true; } }
+        else if (JSON.stringify(lib[k]) !== JSON.stringify(e)) { lib[k] = e; changed = true; }
+    }
+    if (all && writable) for (const k of Object.keys(lib)) if (!entries[k] && SYNC_KEY.test(k) && mayTake(k)) { delete lib[k]; changed = true; }
+    if (changed) { keepLib(lib); afterSync(); }
+}
+// What a page of before December 2026 left on this device: handed over once, as the whole copies it kept.
+async function handOver(theirs) {
+    const lib = library(), gone = read('anime.gone', {}), old = {};
+    for (const [k, e] of Object.entries(lib)) if (SYNC_KEY.test(k) && e.updated > (theirs[k]?.updated || 0)) old[k] = e;
+    for (const [k, at] of Object.entries(gone)) if (!lib[k] && SYNC_KEY.test(k) && at > (theirs[k]?.updated || 0)) old[k] = {gone: true, updated: at};
+    const keys = Object.keys(old);
+    for (let i = 0; i < keys.length; i += 20) await api('/api/progress', {entries: Object.fromEntries(keys.slice(i, i + 20).map(k => [k, old[k]]))});
+    try { localStorage.setItem('anime.sync', '2'); localStorage.removeItem('anime.gone'); } catch {}
+    return keys.length;
+}
+let pulledAt = 0;
+// The server's progress of every show, or of one (key). Asked for again only when the last answer is older than `age` ms.
+function pullProgress(age = 15_000, key = '') {
+    if (key && read('anime.sync', '') !== 2) key = '';   // first what this device still has from before is handed over
+    if (key && writable === false) return Promise.resolve();
+    if (pulls.has(key)) return pulls.get(key);
+    if (!key && Date.now() - pulledAt < age) return Promise.resolve();
+    const ask = async () => {
+        await sendOut();
+        let since = Date.now(), d = await api('/api/progress' + (key ? '?key=' + encodeURIComponent(key) : ''));
+        writable = Boolean(d.writable);
+        if (!writable) for (const [k, v] of outAll()) if (touched.has(v.event.key)) outDrop(k);   // a guest's: never sent
+        if (writable && !key && read('anime.sync', '') !== 2 && await handOver(d.entries)) { since = Date.now(); d = await api('/api/progress'); }
+        if (!key || read('anime.sync', '') === 2 || !writable) take(d.entries || {}, since, !key);
+        if (!key) pulledAt = Date.now();
+        if (writable && outAll().length) sendTimer ||= setTimeout(sendOut, 10_000);
+    };
+    const load = ask().catch(() => {}).finally(() => pulls.delete(key));
+    pulls.set(key, load);
+    return load;
 }
 function afterSync() {
     if (currentView === 'home') drawHome(calendarData, homeSeason);
     else if (currentView === 'library') showLibrary();
     else if (currentView === 'show' && current?.episodes) drawEpisodes();
+    // Paused here and watched further on another device: the picture goes to that place, so playing on does not undo it.
+    const s = session, video = s?.started && playerVideo(), place = s && library()[s.show.key]?.places?.[s.show.episode]?.[0];
+    if (video?.paused && place && Math.abs(place - video.currentTime) > 30 && Math.abs(place - s.lastSaved) > 30) { s.lastSaved = place; video.currentTime = place; }
 }
-addEventListener('visibilitychange', () => { if (document.hidden) pushProgress(true); else pullProgress(); });
-addEventListener('pagehide', () => pushProgress(true));
+addEventListener('visibilitychange', () => { if (document.hidden) sendOut(true); else pullProgress(); });
+addEventListener('pagehide', () => sendOut(true));
+addEventListener('online', () => sendOut());
 
 // A restart of the site (or of the sign-in gateway in front of it) takes a few seconds: reads wait it out
 // instead of failing. 502-504 and Cloudflare's 52x mean "not reachable right now", unless the site itself said so
@@ -861,7 +956,7 @@ function watchList() {
     const items = new Map();
     for (const [key, s] of Object.entries(library())) {
         if (!s.name || s.ep == null) continue;
-        items.set(s.id ? `a:${s.id}` : key, {key, id: s.id, title: s.name, cover: s.cover, banner: s.banner, ep: s.ep, time: s.time, duration: s.duration, dub: s.dub, url: s.url, at: s.updated, local: true});
+        items.set(s.id ? `a:${s.id}` : key, {key, id: s.id, title: s.name, cover: s.cover, banner: s.banner, ep: s.ep, time: s.time, duration: s.duration, dub: s.dub, url: s.url, at: s.updated, local: true, caught: Boolean(s.caught), behind: s.caught ? 0 : undefined});
     }
     for (const e of watchingData?.entries || []) {
         const key = `a:${e.id}`, mine = items.get(key), nextEp = e.progress + 1, out = outSoFar(e);
@@ -869,10 +964,10 @@ function watchList() {
         items.set(key, {key, id: e.id, title: e.title, cover: e.coverLarge || e.cover, banner: e.banner, ep: nextEp, at: e.updatedAt * 1000, ani: e, behind: out == null ? null : Math.max(0, out - e.progress), local: false});
     }
     const list = [...items.values()];
-    for (const i of list) i.ready = (i.local && i.time > 5) || i.behind !== 0;
+    for (const i of list) i.ready = (i.local && i.time > 5) || i.behind !== 0;   // behind 0: every episode that is out was watched
     return list.sort((a, b) => (b.ready - a.ready) || b.at - a.at);
 }
-const hrefFor = i => !i.ready ? `/show/${i.id}` : i.id ? `/show/${i.id}?ep=${i.ep}` : `/watch?${new URLSearchParams({url: i.url, name: i.title, ep: i.ep})}`;
+const hrefFor = i => !i.ready && i.id ? `/show/${i.id}` : i.id ? `/show/${i.id}?ep=${i.ep}` : `/watch?${new URLSearchParams({url: i.url, name: i.title, ep: i.ep})}`;
 const readyLine = i => !i.ready ? (i.ani?.next ? `EP ${i.ani.next.episode} ${until(i.ani.next.at)}` : 'All caught up')
     : i.local && i.time > 5 ? (i.duration ? `${Math.max(1, Math.round((i.duration - i.time) / 60))} min left` : `from ${clock(i.time)}`)
     : i.behind > 1 ? `${i.behind} to catch up` : i.behind === 1 ? 'New episode' : 'Up next';
@@ -976,7 +1071,7 @@ document.addEventListener('click', e => {
     const x = e.target.closest('[data-drop]');
     if (!x) return;
     e.preventDefault(); e.stopPropagation();
-    forget(x.dataset.drop);
+    forget([x.dataset.drop]);
     if (currentView === 'home') drawHome(calendarData, homeSeason); else showLibrary();
 }, true);
 
@@ -1134,7 +1229,7 @@ const watchedLine = e => `Watched ${e.progress}${e.episodes ? ' of ' + e.episode
 function libCard(s, e) {
     const fmt = FORMAT[e.format] || e.format || '', prog = e.episodes ? e.progress / e.episodes : null;
     if (s === 'HERE') return poster({id: e.id, title: e.name, coverLarge: e.cover}, {
-        href: e.id ? `/show/${e.id}` : `/watch?${new URLSearchParams({url: e.url, name: e.name})}`, tag: e.ep != null ? `EP ${e.ep}` : '',
+        href: e.id ? `/show/${e.id}` : `/watch?${new URLSearchParams({url: e.url, name: e.name})}`, tag: e.ep != null && !e.caught ? `EP ${e.ep}` : '',
         meta: `${(e.seen || []).length} watched${e.dub ? ' · Dub' : ''}`, progress: e.duration ? e.time / e.duration : null});
     if (s === 'CURRENT') {
         const out = outSoFar(e), behind = out == null ? null : out - e.progress;
@@ -1166,7 +1261,7 @@ async function showLibrary() {
     const key = `${libStatus}:${items.length}:${listsAt}:${here.length && here[0].updated}`;
     if (grid.dataset.key !== key) { grid.dataset.key = key; libItems = items; libShown = 0; blank(grid); moreLib(); }
     $('#libNote').textContent = !d.connected ? 'AniList is not connected.'
-        : items.length ? '' : libStatus === 'HERE' ? 'Nothing watched on this device yet.' : 'This list is empty.';
+        : items.length ? '' : libStatus === 'HERE' ? 'Nothing watched yet.' : 'This list is empty.';
     $('#clearHistory').hidden = libStatus !== 'HERE' || !here.length;
 }
 // Long lists (Planning can be over a thousand) come in as you scroll.
@@ -1180,10 +1275,8 @@ function moreLib() {
 new IntersectionObserver(es => { if (es[0].isIntersecting && currentView === 'library') moreLib(); }, {rootMargin: '900px'}).observe($('#libMore'));
 $('#libTabs').addEventListener('click', e => { const b = e.target.closest('[data-s]'); if (b) nav('/library' + (b.dataset.s === 'CURRENT' ? '' : '?s=' + b.dataset.s.toLowerCase()), true); });
 $('#clearHistory').addEventListener('click', () => {
-    if (!confirm(syncWritable ? 'Clear your watch history on every device? Your AniList lists are not touched.' : 'Clear what you watched on this device? Your AniList lists are not touched.')) return;
-    const gone = read(GONE, {}), now = Date.now();
-    for (const k of Object.keys(library())) { gone[k] = now; if (SYNC_KEY.test(k)) pushKeys.add(k); }
-    write(GONE, gone); write(LIB, {}); pushProgress(); showLibrary();
+    if (!confirm(writable ? 'Clear your watch history on every device? Your AniList lists are not touched.' : 'Clear what you watched on this device? Your AniList lists are not touched.')) return;
+    forget(Object.keys(library())); sendOut(); showLibrary();
 });
 
 // ---------- Search (top right) ----------
@@ -1229,16 +1322,16 @@ async function showSearch(text) {
 }
 
 // ---------- one show ----------
-let current = null, playRun = 0, startTimer;
+let current = null, playRun = 0, startTimer;   // playRun: which play or source is the current one
 function setDub(dub) { current.dub = dub; $('#sub').setAttribute('aria-pressed', String(!dub)); $('#dub').setAttribute('aria-pressed', String(dub)); }
 for (const [id, dub] of [['sub', false], ['dub', true]]) $('#' + id).addEventListener('click', () => {
     if (!current || current.dub === dub) return;
-    setDub(dub); remember(current, {dub});
+    setDub(dub); noteFact(current, {dub});
     if (current.episode != null) play(current.episode);
 });
 $('#heroDesc').addEventListener('click', e => e.currentTarget.classList.toggle('open'));
 $('#closePlayer').addEventListener('click', () => { stopPlayer(); epAddress(null); drawEpisodes(); headerState(); });
-$('#source').addEventListener('click', () => { if (current?.sources?.length) loadSource((current.sourceIndex + 1) % current.sources.length, true); });
+$('#source').addEventListener('click', () => { if (current?.sources?.length) loadSource((current.sourceIndex + 1) % current.sources.length, {byHand: true, at: session?.started ? playerVideo()?.currentTime : session?.at}); });
 $('#prev').addEventListener('click', () => step(-1));
 $('#next').addEventListener('click', () => step(1));
 $('#playMain').addEventListener('click', () => { const ep = Number($('#playMain').dataset.ep); if (Number.isFinite(ep)) go(ep); });
@@ -1286,6 +1379,7 @@ function drawActions() {
     let ep = eps[0], verb = 'Play', detail = `Episode ${eps[0]}`;
     const ani = current.id ? aniEntry(current.id) : null;
     if (ani && eps.includes(ani.progress + 1) && !(saved.ep != null && saved.ep >= ani.progress + 1)) { ep = ani.progress + 1; detail = `Episode ${ep}`; }
+    else if (saved.caught && !eps.includes(saved.ep)) { ep = eps[eps.length - 1]; detail = `Episode ${ep}`; }
     else if (saved.ep != null && eps.includes(saved.ep)) { ep = saved.ep; if (saved.time > 10) { verb = 'Resume'; detail = `EP ${ep} · ${clock(saved.time)}`; } else detail = `Episode ${ep}`; }
     main.hidden = current.episode === ep && Boolean(current.sources);
     main.innerHTML = `${PLAY_ICON}<span>${esc(verb)}</span><small>${esc(detail)}</small>`; main.dataset.ep = ep;
@@ -1327,7 +1421,7 @@ $('#pickList').addEventListener('click', e => {
     if (current.id) {
         // Kept on the server for every device and guest link; on this PC without the write token, on this device only.
         const p = read(PICKS, {}), id = current.id;
-        if (syncWritable) { delete p[id]; api('/api/pick', {id, url: c.url, name: c.name}).catch(err => toast(err.message)); }
+        if (writable) { delete p[id]; api('/api/pick', {id, url: c.url, name: c.name}).catch(err => toast(err.message)); }
         else p[id] = c.url;
         write(PICKS, p);
     }
@@ -1357,6 +1451,10 @@ async function openShow(spec, episode) {
     $('#playMain').hidden = $('#playLatest').hidden = $('#actions').hidden = true; $('#ranges').hidden = true; blank($('#ranges')); $('#rematch').hidden = true;
     drawHero();
     const show = current;
+    pullProgress(0, key);   // where another device left it
+    // An episode of a show whose AnimDL page is known (watched before, or given): its sources are looked for while the show's page loads.
+    const known = spec.url || (!read(PICKS, {})[show.id] && saved.url);
+    if (episode != null && known) askAhead({...show, url: known}, episode);
     if (!show.id) { await useSource({url: spec.url, name: current.name}, show, episode); return; }
     $('#epNote').textContent = 'Finding it in AnimDL…'; $('#epNote').className = 'note';
     try {
@@ -1398,30 +1496,64 @@ async function useSource(pick, show, episode) {
         if (current !== show) return;
         $('#epNote').textContent = e.message; $('#epNote').className = 'note bad'; return;
     }
-    if (show.id && library()[show.key]) remember(show, {url: show.url});
+    if (show.id && library()[show.key] && library()[show.key].url !== show.url) noteFact(show, {url: show.url});
     drawEpisodes();
     if (episode != null && show.episodes.length) play(nearest(episode));
 }
 
+// ---- the player's frame: loaded once, then given one video after another ----
+// It stays while episodes and sources change, so fullscreen, volume, speed and the subtitle choice stay with it.
+let playerLoad = null;   // a promise of the frame's window
+function player() {
+    return playerLoad ??= new Promise((resolve, reject) => {
+        const late = setTimeout(() => { playerLoad = null; reject(new Error('The player did not load. Try again.')); }, 20000);
+        frame.onload = () => {
+            let win; try { win = frame.contentWindow; if (!win.loadMedia) return; } catch { return; }
+            clearTimeout(late); frame.onload = null;
+            attachPlayer(win); resolve(win);
+        };
+        frame.src = '/player.html';
+    });
+}
+const playerWindow = () => { try { return frame.contentWindow.loadMedia ? frame.contentWindow : null; } catch { return null; } };
 function stopPlayer() {
     playRun++;
     clearTimeout(startTimer);
+    playerLoad = session = null;
+    frame.onload = null;
     frame.src = 'about:blank';
     $('#stageWrap').hidden = true;
     document.body.classList.remove('playing', 'theater', 'idle');
     if (current) { current.sources = null; current.episode = null; }
     try { navigator.mediaSession.metadata = null; } catch {}
 }
-function cover(text, bad = false, busy = false) { veil.innerHTML = (busy ? '<div class="spin"></div>' : '') + `<div>${esc(text)}</div>`; veil.className = bad ? 'bad' : ''; veil.hidden = !text; }
-// The next episode's sources, asked for near the end of this one, so it starts at once (finding them can take a minute).
+function cover(text, bad = false, busy = false) {
+    veil.innerHTML = (busy ? '<div class="spin"></div>' : '') + `<div>${esc(text)}</div>`; veil.className = bad ? 'bad' : ''; veil.hidden = !text;
+    // In fullscreen only the player's own frame is seen: it says the same.
+    const win = playerWindow();
+    if (win?.document.fullscreenElement) win.mediaMessage(text);
+}
+
+// ---- an episode's sources ----
+// The first good ones come at once, the others a moment later (d.rest): they are added to the same list.
+function askSources(show, ep) {
+    const liked = library()[show.key]?.src || '';
+    return api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(ep)}&dub=${show.dub ? 1 : 0}${liked ? '&prefer=' + encodeURIComponent(liked) : ''}`).then(d => {
+        d.rest = d.more ? api('/api/play/more?id=' + encodeURIComponent(d.more)).then(m => { d.sources.push(...m.sources); }).catch(() => {}) : Promise.resolve();
+        return d;
+    });
+}
+// Asked for ahead: the next episode near the end of this one, or the one an address names while its show still loads.
 let ahead = null;   // {key, url, ep, dub, at, load}
+function askAhead(show, ep) {
+    if (ahead && ahead.key === show.key && ahead.url === show.url && ahead.ep === ep && ahead.dub === show.dub) return;
+    const mine = {key: show.key, url: show.url, ep, dub: show.dub, at: Date.now()};
+    mine.load = askSources(show, ep).catch(() => { if (ahead === mine) ahead = null; return null; });
+    ahead = mine;
+}
 function prefetchNext(show) {
     const next = show.episodes?.[show.episodes.indexOf(show.episode) + 1];
-    if (next == null || (ahead && ahead.key === show.key && ahead.ep === next && ahead.dub === show.dub)) return;
-    const mine = {key: show.key, url: show.url, ep: next, dub: show.dub, at: Date.now()};
-    mine.load = api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(next)}&dub=${show.dub ? 1 : 0}`)
-        .catch(() => { if (ahead === mine) ahead = null; return null; });
-    ahead = mine;
+    if (next != null) askAhead(show, next);
 }
 function takeAhead(show, episode) {
     const a = ahead;
@@ -1429,12 +1561,19 @@ function takeAhead(show, episode) {
     return a && a.key === show.key && a.url === show.url && a.ep === episode && a.dub === show.dub && Date.now() - a.at < 15 * 60_000 ? a.load : null;
 }
 // A source by name, to put the one that last played for this show first next time.
-const sourceName = s => s.label ? `${s.label}|${s.quality || ''}` : '';
-async function play(episode, fresh = false) {
+const sourceName = s => s.name || (s.label ? `${s.label}|${s.quality || ''}` : '');
+// fresh: ask again even if the sources are here (their addresses have run out); at: go on from this second.
+async function play(episode, {fresh = false, at = null, hold = false} = {}) {
     const show = current, run = ++playRun;
     clearTimeout(startTimer);
+    session = null;
+    if (!fresh) show.again = 0;
+    // Where another device left it, asked for while the sources are looked for; playing waits for it 1.5 s at most.
+    const synced = fresh ? null : Promise.race([pullProgress(0, show.key), pause(1500)]);
+    if (!fresh || !show.sitting) show.sitting = newSitting(show.key, episode);
     show.episode = episode; show.sources = null; show.page = null;
-    frame.src = 'about:blank';
+    try { playerWindow()?.unloadMedia(); } catch {}
+    player().catch(() => {});   // loads beside the search for sources
     $('#stageWrap').hidden = false;
     document.body.classList.add('playing', 'idle');   // idle: nothing is playing yet (TV shows the bar over the video)
     headerState();
@@ -1450,16 +1589,17 @@ async function play(episode, fresh = false) {
     try {
         const early = fresh ? null : takeAhead(show, episode);
         let d = early ? await early : null;
-        show.early = Boolean(d);
-        if (!d) d = await api(`/api/play?url=${encodeURIComponent(show.url)}&ep=${encodeURIComponent(episode)}&dub=${show.dub ? 1 : 0}`);
+        if (!d) d = await askSources(show, episode);
         if (run !== playRun) return;
-        const liked = library()[show.key]?.src, sources = [...d.sources], at = liked ? sources.findIndex(s => sourceName(s) === liked) : -1;
-        if (at > 0) sources.unshift(...sources.splice(at, 1));
-        show.sources = sources;
-        const saved = library()[show.key];
-        remember(show, {ep: episode, dub: show.dub, ...(saved?.ep === episode ? {} : {time: 0, duration: 0})});
+        const liked = library()[show.key]?.src, first = liked ? d.sources.findIndex(s => sourceName(s) === liked) : -1;
+        if (first > 0) d.sources.unshift(...d.sources.splice(first, 1));
+        show.sources = d.sources; show.rest = d.rest;
+        d.rest.then(() => { if (current === show && show.sources === d.sources) drawSource(); });
+        await synced;
+        if (run !== playRun) return;
+        if (!fresh) noteOpen(show, show.sitting);
         drawActions();
-        loadSource(0);
+        loadSource(0, {at, hold});
     } catch (e) { if (run === playRun) cover(e.message + (show.dub ? ' Try Sub.' : ''), true); }
 }
 // Lock screen, headset and notification controls (Media Session): set in this page and in the player's frame, since
@@ -1488,91 +1628,149 @@ function mediaPosition(video) {
 // "Skip intro" (ending, recap) from AniSkip's times, kept only when they were timed on a video of this length.
 // The button sits in the player's frame, so it is there in fullscreen too; on a TV, OK takes it (window.skipNow).
 const SKIP_LABEL = {op: 'Skip intro', 'mixed-op': 'Skip intro', ed: 'Skip ending', 'mixed-ed': 'Skip ending', recap: 'Skip recap'};
-function offerSkips(show, video, inner, run) {
+function offerSkips(show, run) {
     if (!show.id || !Number.isInteger(show.episode) || show.episode < 1) return;
-    let list = null, offered = null;
-    api(`/api/skips?id=${show.id}&ep=${show.episode}`).then(d => { if (run === playRun) list = Array.isArray(d.skips) ? d.skips : []; }).catch(() => {});
+    api(`/api/skips?id=${show.id}&ep=${show.episode}`).then(d => { if (session?.run === run) session.skips = Array.isArray(d.skips) ? d.skips : []; }).catch(() => {});
+}
+function skipButton(win, video) {
     // Shown and hidden by its style: the player's own "button { display: inline-flex }" would outrank the hidden attribute.
-    const btn = inner.createElement('button'), showBtn = on => { btn.style.display = on ? 'inline-flex' : 'none'; };
+    const inner = win.document, btn = inner.createElement('button'), showBtn = on => { btn.style.display = on ? 'inline-flex' : 'none'; };
+    let offered = null;
     btn.type = 'button';
     btn.style.cssText = 'display:none;position:absolute;right:24px;bottom:96px;z-index:5;width:auto;height:auto;padding:10px 20px;border-radius:999px;border:1px solid rgba(236,232,225,.45);background:rgba(27,26,24,.85);color:#ece8e1;font:600 15px/1.2 "Segoe UI",system-ui,sans-serif;cursor:pointer';
     (inner.getElementById('player') || inner.body).append(btn);
     const fits = s => !s.length || !Number.isFinite(video.duration) || Math.abs(s.length - video.duration) <= 20;
-    const jump = () => {
-        if (!offered) return false;
-        video.currentTime = Math.min(offered.end, (Number.isFinite(video.duration) ? video.duration : Infinity) - 0.5);
-        offered = null; showBtn(false);
-        return true;
-    };
-    btn.addEventListener('click', e => { e.stopPropagation(); jump(); });
-    try { frame.contentWindow.skipNow = () => Boolean(offered) && jump(); } catch {}
-    video.addEventListener('timeupdate', () => {
-        if (run !== playRun || !list?.length) return;
-        const t = video.currentTime, s = list.find(x => fits(x) && t >= x.start && t < x.end - 2) || null;
+    const offer = s => {
         if (s === offered) return;
         offered = s; showBtn(Boolean(s));
         if (s) btn.textContent = (SKIP_LABEL[s.type] || 'Skip') + (window.TV?.on ? '  ·  OK' : '');
+    };
+    const jump = () => {
+        if (!offered) return false;
+        video.currentTime = Math.min(offered.end, (Number.isFinite(video.duration) ? video.duration : Infinity) - 0.5);
+        offer(null);
+        return true;
+    };
+    btn.addEventListener('click', e => { e.stopPropagation(); jump(); });
+    win.skipNow = jump;
+    video.addEventListener('emptied', () => offer(null));
+    video.addEventListener('timeupdate', () => {
+        const t = video.currentTime;
+        offer(session?.skips?.find(x => fits(x) && t >= x.start && t < x.end - 2) || null);
     });
 }
-function loadSource(index, byHand = false) {
-    const show = current, source = show.sources[index], run = ++playRun;
-    show.sourceIndex = index;
+
+// ---- playing one source ----
+// session: {show, run, index, source, byHand, at, started, lastSaved, moved: when the picture last moved}
+let session = null;
+const STALL = 20_000;        // a picture that has not moved for this long: the source is given up
+const START = 15_000;        // the same for one that has not begun, while there are others to try (else twice that)
+function drawSource() {
+    const show = current, source = show?.sources?.[show.sourceIndex];
+    if (!source) return;
     const label = [source.label, source.quality ? source.quality + 'p' : ''].filter(Boolean).join(' ');
     $('#source').hidden = show.sources.length < 2;
-    $('#source').innerHTML = `<svg class="i" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4.5h-4.5"/></svg>${source.quality ? num(source.quality) + 'p · ' : ''}Source ${index + 1}/${show.sources.length}`;
-    $('#source').title = `Source ${index + 1} of ${show.sources.length}${label ? ' (' + label + ')' : ''}. Click to try another.`;
-    cover('Loading video…', false, true);
-    const absolute = p => new URL(p, location.origin).href;
-    const payload = {url: absolute(source.url), hls: source.hls, title: `${show.name}: Episode ${show.episode}`, subtitle_tracks: source.subtitle_tracks.map(t => ({...t, url: absolute(t.url)}))};
-    const failed = reason => {
-        if (run !== playRun) return;
-        clearTimeout(startTimer);
-        if (!byHand && index + 1 < show.sources.length) { toast('That source failed. Trying the next one…'); loadSource(index + 1); }
-        else if (!byHand && show.early) { show.early = false; play(show.episode, true); }   // fetched a while ago: ask again
-        else cover(reason + (show.sources.length > 1 ? ' Tap “Source” to try another.' : ' Try again later, or the other audio.'), true);
-    };
-    frame.onload = () => {
-        if (run !== playRun) return;
-        let inner, video;
-        try { inner = frame.contentWindow.document; video = inner.querySelector('video'); } catch { return; }
-        if (!video) return;
-        if (window.TV?.on && frame.contentWindow.TV?.on) { frame.focus({preventScroll: true}); frame.contentWindow.focus(); }
-        video.addEventListener('playing', () => { if (run === playRun) document.body.classList.remove('idle'); });
-        video.addEventListener('pause', () => { if (run === playRun) document.body.classList.add('idle'); });
-        const saved = library()[show.key] || {};
-        const resume = saved.ep === show.episode ? Number(saved.time) || 0 : 0;
-        let lastSaved = 0, started = false;
-        video.addEventListener('loadedmetadata', () => {
-            started = true; clearTimeout(startTimer); cover('');
-            if (resume > 10 && (!Number.isFinite(video.duration) || resume < video.duration - 45)) video.currentTime = resume;
-            if (sourceName(source) && library()[show.key]?.src !== sourceName(source)) remember(show, {src: sourceName(source)});
-            offerSkips(show, video, inner, run);
-        }, {once: true});
-        mediaControls(show, video);
-        video.addEventListener('timeupdate', () => {
-            if (run !== playRun || !started || Math.abs(video.currentTime - lastSaved) < 5) return;
-            lastSaved = video.currentTime;
-            const change = {ep: show.episode, dub: show.dub, time: video.currentTime, duration: video.duration || 0};
-            if (video.duration > 60 && video.duration - video.currentTime < 180) prefetchNext(show);
-            mediaPosition(video);
-            if (video.duration && video.currentTime > video.duration * 0.85) { change.seen = [...new Set([...(library()[show.key]?.seen || []), show.episode])]; tellAniList(show, show.episode); }
-            remember(show, change);
-        });
-        video.addEventListener('ended', () => {
-            if (run !== playRun) return;
-            const at = show.episodes.indexOf(show.episode), following = show.episodes[at + 1];
-            remember(show, {seen: [...new Set([...(library()[show.key]?.seen || []), show.episode])], ...(following != null ? {ep: following, time: 0, duration: 0} : {})});
-            tellAniList(show, show.episode);
-            if (following != null) { toast(`Up next: episode ${following}`); go(following); } else drawEpisodes();
-        });
-        const status = inner.querySelector('#status');
-        if (status) new MutationObserver(() => { if (/could not load/i.test(status.textContent) && !started) failed('This source could not be played.'); })
-            .observe(status, {childList: true, characterData: true, subtree: true});
-    };
-    clearTimeout(startTimer);
-    startTimer = setTimeout(() => failed('This source did not start.'), 25000);
-    frame.src = `/player.html?n=${Date.now()}#${encodeURIComponent(JSON.stringify(payload))}`;
+    $('#source').innerHTML = `<svg class="i" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v4.5h-4.5"/></svg>${source.quality ? num(source.quality) + 'p · ' : ''}Source ${show.sourceIndex + 1}/${show.sources.length}`;
+    $('#source').title = `Source ${show.sourceIndex + 1} of ${show.sources.length}${label ? ' (' + label + ')' : ''}. Click to try another.`;
 }
+// Where to start an episode: where it was left, unless that is its beginning or its end.
+function resumeAt(show) {
+    const saved = library()[show.key] || {}, [t, d] = saved.places?.[show.episode] || (saved.ep === show.episode ? [Number(saved.time) || 0, saved.duration] : [0, 0]);
+    return t > 10 && !finished(t, d) ? t : 0;
+}
+async function loadSource(index, {byHand = false, at = null, hold = false, quiet = false} = {}) {
+    const show = current, source = show.sources[index], run = ++playRun;
+    show.sourceIndex = index;
+    const mine = session = {show, run, index, source, byHand, hold, at: at ?? resumeAt(show), started: false, lastSaved: 0, moved: Date.now()};
+    drawSource();
+    cover('Loading video…', false, true);
+    clearTimeout(startTimer);
+    const others = show.sources.some((s, i) => i !== index && !s.dead);
+    startTimer = setTimeout(() => sourceFailed(mine, 'This source did not start.'), others ? START : 2 * START);
+    const absolute = p => new URL(p, location.origin).href;
+    try {
+        const win = await player();
+        if (session !== mine) return;
+        win.loadMedia({url: absolute(source.url), hls: source.hls, title: `${show.name}: Episode ${show.episode}`, start: mine.at, paused: hold,
+            subtitle_tracks: source.subtitle_tracks.map(t => ({...t, url: absolute(t.url)}))});
+        mediaControls(show, win.document.querySelector('video'));
+        // On a TV the picture takes the focus; a source changed by itself (quiet) leaves it where it is.
+        if (!quiet && window.TV?.on && win.TV?.on) { frame.focus({preventScroll: true}); win.focus(); }
+    } catch (e) { if (session === mine) { clearTimeout(startTimer); cover(e.message, true); } }
+}
+// A source that cannot go on: the next one takes over at the same place. When none is left, the sources are asked for
+// once more (their addresses may have run out), and only then is it said.
+async function sourceFailed(mine, reason) {
+    if (session !== mine) return;
+    const {show, source} = mine, video = playerVideo();
+    clearTimeout(startTimer);
+    const began = mine.started, at = began ? video?.currentTime || mine.at : mine.at, hold = began ? Boolean(video?.paused) : mine.hold;
+    mine.started = false;   // whatever its video still does is not progress
+    if (navigator.onLine === false) {   // not the source's fault: go on when the connection is back
+        cover('No connection. This goes on when it is back.', true);
+        mine.waiting = true;
+        try { playerWindow()?.unloadMedia(); } catch {}
+        addEventListener('online', () => { if (session === mine) loadSource(mine.index, {at, hold, quiet: true}); }, {once: true});
+        return;
+    }
+    source.dead = true;
+    if (mine.byHand && !began) { cover(reason + ' Tap “Source” to try another.', true); return; }
+    const next = () => { const n = show.sources.length; for (let i = 1; i < n; i++) { const k = (mine.index + i) % n; if (!show.sources[k].dead) return k; } return -1; };
+    if (next() < 0) {
+        cover('Looking for another source…', false, true);
+        await show.rest;
+        if (session !== mine) return;
+    }
+    if (next() >= 0) { toast('That source failed. Going on with the next one…'); loadSource(next(), {at, hold, quiet: true}); }
+    else if (!show.again) { show.again = 1; play(show.episode, {fresh: true, at, hold}); }
+    else cover(reason + (show.sources.length > 1 ? ' Tap “Source” to try another.' : ' Try again later, or the other audio.'), true);
+}
+const playerVideo = () => { try { return frame.contentWindow.document.querySelector('video'); } catch { return null; } };
+// Once per player frame: what its video does concerns whatever `session` is playing.
+function attachPlayer(win) {
+    const video = win.document.querySelector('video');
+    skipButton(win, video);
+    win.document.getElementById('player').addEventListener('mediafail', () => { if (session) sourceFailed(session, 'This source could not be played.'); });
+    video.addEventListener('playing', () => { if (session) { document.body.classList.remove('idle'); session.moved = Date.now(); } });
+    video.addEventListener('pause', () => { if (session) document.body.classList.add('idle'); });
+    video.addEventListener('loadedmetadata', () => {
+        const s = session;
+        if (!s || s.started) return;
+        s.started = true; s.moved = Date.now(); clearTimeout(startTimer); cover('');
+        if (s.at && Number.isFinite(video.duration) && s.at > video.duration - 5) video.currentTime = 0;   // another cut of it
+        const name = sourceName(s.source);
+        if (name && library()[s.show.key]?.src !== name) noteFact(s.show, {src: name});
+        offerSkips(s.show, s.run);
+    });
+    video.addEventListener('seeking', () => { if (session) session.moved = Date.now(); });
+    video.addEventListener('timeupdate', () => {
+        const s = session;
+        if (!s?.started) return;
+        s.moved = Date.now();
+        if (Math.abs(video.currentTime - s.lastSaved) < 5) return;
+        s.lastSaved = video.currentTime;
+        if (video.currentTime > s.at + 60) s.show.again = 0;   // it plays: a later failure may ask for sources once more
+        const {show} = s;
+        if (video.duration > 60 && video.duration - video.currentTime < 180) prefetchNext(show);
+        mediaPosition(video);
+        if (notePlay(show, show.sitting, video.currentTime, video.duration || 0)) tellAniList(show, show.episode);
+    });
+    video.addEventListener('ended', () => {
+        const s = session;
+        if (!s?.started) return;
+        const {show} = s, at = show.episodes.indexOf(show.episode), following = show.episodes[at + 1];
+        notePlay(show, show.sitting, video.duration || video.currentTime, video.duration || 0, true);
+        tellAniList(show, show.episode);
+        if (following != null) { toast(`Up next: episode ${following}`); go(following); } else drawEpisodes();
+    });
+}
+// A source that hangs says nothing: the picture just stops.
+setInterval(() => {
+    const s = session, video = s?.started && !s.waiting && playerVideo();
+    if (!video || document.hidden) { if (s) s.moved = Date.now(); return; }
+    if (video.paused || video.ended || video.readyState > 2) s.moved = Date.now();
+    else if (Date.now() - s.moved > STALL) sourceFailed(s, 'This source stopped.');
+}, 1000);
 window.toggleTheater = () => document.body.classList.toggle('theater');
 
 // ---------- header: see-through over a banner, the show's name once scrolled ----------
@@ -1616,6 +1814,7 @@ function render() {
     if (view !== 'search' && document.activeElement !== q) { q.value = ''; $('#qClear').hidden = true; }
     if (view !== 'show' && current) { stopPlayer(); current = null; }
     if (view !== 'show') document.title = VIEW_TITLE[view] ? `${VIEW_TITLE[view]} · Anime` : 'Anime';
+    if (view === 'home' || view === 'library') pullProgress();
     if (view === 'home') showHome();
     else if (view === 'calendar') showCalendar();
     else if (view === 'season') showSeason();
@@ -1674,7 +1873,7 @@ dragScroll($('#board'));
 dragScroll($('#libTabs'));
 if (!history.state) history.replaceState({y: 0, n: 0}, '');
 render();
-pullProgress(true);
+pullProgress(0);
 </script>
 <script>
 // Ctrl+click (Cmd+click on a Mac) on the page itself, not on a link, button, card or field: the next of the three
