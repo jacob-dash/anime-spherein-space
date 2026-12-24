@@ -392,9 +392,10 @@ class Devices(Browser):
 
     def test_a_report_that_could_not_be_sent_goes_out_at_the_next_visit(self):
         self.open()
-        # Refused in the page itself: a request made while it closes passes Playwright's routes by.
+        # As the version before answers during a deploy, so not to be taken for "never". In the page itself: a request
+        # made while it closes passes Playwright's routes by.
         self.page.evaluate("""() => { const real = window.fetch;
-            window.fetch = (u, o) => o?.method === 'POST' && String(u) === '/api/progress' ? Promise.reject(new TypeError('offline')) : real(u, o); }""")
+            window.fetch = (u, o) => o?.method === 'POST' && String(u) === '/api/progress' ? Promise.resolve(new Response('{"error": "Bad progress"}', {status: 400})) : real(u, o); }""")
         self.pick(2)
         self.playing(2)
         self.seek(40)

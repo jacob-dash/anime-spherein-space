@@ -774,9 +774,9 @@ function sendOut(leaving = false) {
     const began = Date.now(), body = JSON.stringify({events: batch.map(([, v]) => ({...v.event, age: Math.max(0, began - v.at)}))});
     const run = fetch('/api/progress', {method: 'POST', keepalive: leaving, headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body,
         ...(leaving ? {} : {signal: AbortSignal.timeout?.(15_000)})}).then(async r => {
-        if (!r.ok && ![400, 413].includes(r.status)) throw new Error();   // those two would never be taken
-        const d = r.ok ? await r.json() : {entries: {}};
-        if (!d.entries) throw new Error();   // not this site's answer
+        // A 400 too: the version of before December 2026 (during a deploy, or put back) gives it for every event.
+        const d = r.ok ? await r.json() : {};
+        if (!d.entries) throw new Error();   // not taken, or not this site's answer: later
         for (const [k] of batch) outDrop(k);
         take(d.entries || {}, began);
         if (outAll().length) sendTimer ||= setTimeout(sendOut, all.length > batch.length ? 0 : 10_000);
