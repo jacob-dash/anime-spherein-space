@@ -1718,9 +1718,13 @@ class Media:
         return "\n".join(lines).encode()
 
 
+STARTED = time.monotonic()
+
+
 def stored(what, do):
     """The database's answer, or None: playback goes on from memory alone while it is away."""
-    if not DB.health():
+    # Just started, its first check is still to come: a player that was in the middle of an episode waits that long.
+    if not DB.health() and not (time.monotonic() - STARTED < 15 and DB.ready.wait(5)):
         return None
     try:
         return do()
