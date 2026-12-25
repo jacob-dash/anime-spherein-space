@@ -1722,6 +1722,9 @@ async function loadSource(index, {byHand = false, at = null, hold = false, quiet
         if (!quiet && window.TV?.on && win.TV?.on) { frame.focus({preventScroll: true}); win.focus(); }
     } catch (e) { if (session === mine) { clearTimeout(startTimer); cover(e.message, true); } }
 }
+// Whether the site itself answers. Everything is relayed through it: while it is away, no source can play.
+const siteUp = () => fetch('/healthz', {cache: 'no-store', signal: AbortSignal.timeout?.(8000)}).then(async r => r.ok && 'build' in await r.json()).catch(() => false);
+const OUTAGE = 10 * 60_000;   // this long an outage is waited out
 // A source that cannot go on: the next one takes over at the same place. When none is left, the sources are asked for
 // once more (their addresses may have run out), and only then is it said.
 async function sourceFailed(mine, reason, slow = false) {
@@ -1738,6 +1741,22 @@ async function sourceFailed(mine, reason, slow = false) {
         mine.waiting = true;
         try { playerWindow()?.unloadMedia(); } catch {}
         addEventListener('online', () => { if (session === mine) loadSource(mine.index, {at, hold, quiet: true}); }, {once: true});
+        return;
+    }
+    // Nor when the site is away (a restart, an outage): the same source goes on when it is back.
+    const up = await siteUp();
+    if (session !== mine) return;
+    if (!up) {
+        cover('The site is not reachable. This goes on when it is back.', false, true);
+        mine.waiting = true;
+        try { playerWindow()?.unloadMedia(); } catch {}
+        for (const since = Date.now(); Date.now() - since < OUTAGE;) {
+            await pause(2000);
+            const back = await siteUp();
+            if (session !== mine) return;
+            if (back) { loadSource(mine.index, {at, hold, byHand: mine.byHand && !began, quiet: true}); return; }
+        }
+        cover('The site is not reachable right now. Try again in a moment.', true);
         return;
     }
     source.dead = true;

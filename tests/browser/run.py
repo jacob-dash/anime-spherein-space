@@ -187,8 +187,8 @@ class Browser(unittest.TestCase):
         return (page or self.page).frame_locator("#frame")
 
 
-class Bugs(Browser):
-    """What the audit of 2026-12-24 found."""
+class Timeout(Browser):
+    """Alone with its short deadline: on a busy PC a good source may need longer than that."""
     settings = {"PLAY_DEADLINE": 1.5}
 
     def test_a_source_timeout_is_told_once_and_soon(self):
@@ -202,6 +202,10 @@ class Bugs(Browser):
         self.assertIn("too long", said["veil"])
         self.assertNotIn("restarting", said["veil"])
         self.assertEqual(len([u for u in self.page.asked if u.startswith("/api/play?")]), 1)
+
+
+class Bugs(Browser):
+    """What the audit of 2026-12-24 found (with Timeout above)."""
 
     def test_the_source_that_last_worked_comes_first(self):
         self.open()
@@ -359,6 +363,22 @@ class Playing(Browser):
         s = self.until(lambda s: s["t"] > 90.5 and not s["paused"], 30, why="it goes on")
         self.assertLess(s["t"], 100)
         self.assertEqual(self.page.evaluate("current.sourceIndex"), first)   # the same source: its addresses were kept
+
+    def test_a_long_outage_of_the_site_is_waited_out(self):
+        """The site being away is not the sources' fault: none is given up, and the episode goes on by itself."""
+        self.world.horizon = 40
+        self.open()
+        self.pick(1)
+        self.playing(1)
+        first = self.page.evaluate("current.sourceIndex")
+        self.site.stop()
+        self.world.horizon = None
+        self.seek(90)
+        self.page.wait_for_timeout(45_000)
+        self.site.start()
+        s = self.until(lambda s: s["t"] > 90.5 and not s["paused"], 30, why="it goes on")
+        self.assertLess(s["t"], 100)
+        self.assertEqual(self.page.evaluate("current.sourceIndex"), first)
 
     def test_subtitles_start_in_english_and_a_choice_is_kept(self):
         self.open()
