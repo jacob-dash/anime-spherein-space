@@ -6,6 +6,8 @@ a time, held in memory and kept in the database (server.py gives `load` and `sav
 
 It ends when the owner says so, HOST_GONE after the owner's player was last open, or LONGEST after it began. Its token
 is then worthless for good."""
+import hashlib
+import hmac
 import re
 import secrets
 import threading
@@ -19,6 +21,7 @@ SILENT_PAUSED = 80        # a paused one in a background tab: browsers let its t
 LEAVING = 4               # a page that said goodbye may be reloading or changing episode
 GUEST_GONE = 45           # a guest asks at least every 25 s
 GUESTS = 6                # measured: see README, "Watch party"
+SAME_ADDRESS = 3          # of them behind one address, so that one person cannot take every place
 KEY_LIFE = 15 * 60        # a page's right to steer, asked for again with the owner's session
 KEYS = 40
 JUMP = {"file": 0.3, "embed": 2.5}   # guests are told of a place that is off by more than this (seconds)
@@ -68,25 +71,34 @@ def clean_media(sent):
     return None
 
 
+class NotYet(Exception):
+    """The database has not yet said whether a party goes on: neither "no party" nor a new one then."""
+
+
 class Party:
     def __init__(self, load=lambda: None, save=lambda doc: None):
         self.load, self.save, self.loaded = load, save, False
         self.news = threading.Condition(threading.RLock())
         self.now = None      # the party: see start()
-        self.guests = {}     # guest id -> when last heard of
+        self.guests = {}     # guest id -> (when last heard of, address)
         self.turns = {}      # guest id -> their newest question: it ends the one before, so each holds one thread
         self.keys = {}       # key -> (until when, the browser it was given to)
         self.saved = 0.0
         self.boot, self.count = secrets.token_urlsafe(6), 0
 
     # ---- its life ----
+    def open(self):
+        """Once, before anything else: the party of before a restart. Raises what `load` does."""
+        doc = self.load()
+        with self.news:
+            if isinstance(doc, dict) and TOKEN.fullmatch(str(doc.get("token"))) and isinstance(doc.get("secret"), str):
+                self.now = doc
+            self.loaded = True
+
     def current(self):
         """The party going on, or None. Called with the lock held."""
-        if not self.loaded:   # raises while the database cannot say: neither "no party" nor a new one then
-            doc = self.load()
-            self.loaded = True
-            if isinstance(doc, dict) and TOKEN.fullmatch(str(doc.get("token"))):
-                self.now = doc
+        if not self.loaded:
+            raise NotYet
         p = self.now
         if p and (time.time() - p["seen"] > HOST_GONE or time.time() - p["born"] > LONGEST):
             self.finish()
@@ -125,28 +137,30 @@ class Party:
             if not p:
                 return {"on": False}
             return {"on": True, "token": p["token"], "guests": len(self.present()), "most": GUESTS, "here": bool(tab) and p["tab"] == tab,
-                    "mine": p["browser"] == browser, "ends": round(p["born"] + LONGEST - time.time())}
+                    "mine": p["browser"] == browser, "away": self.status(p, time.time()) == "away", "ends": round(p["born"] + LONGEST - time.time())}
 
     def steer(self, browser, sent):
         """What the owner's page asks. op: start | end | leave | play (here it plays; take: also from another browser)."""
-        op, tab = sent.get("op"), sent.get("tab")
+        op, tab, n = sent.get("op"), sent.get("tab"), amount(sent.get("n"), 0, 1e12, 0)   # n: a tab's words are numbered
         if not isinstance(tab, str) or not NAME.fullmatch(tab):
             raise ValueError("tab")
         with self.news:
             p, now = self.current(), time.time()
+            if p and p["tab"] == tab and n < p["n"]:   # it comes late: a newer word of this tab was heard already
+                return self.for_owner(browser, tab)
             if op == "end":
                 if p:
                     self.finish()
             elif op == "leave":
                 if p and p["tab"] == tab and p["left"] is None:
-                    p["left"] = now
+                    p["left"], p["n"] = now, n
             elif op in ("start", "play"):
                 media = clean_media(sent.get("media"))
                 if not media:
                     raise ValueError("media")
                 if op == "start" and not p:
                     self.guests.clear()
-                    p = self.now = {"token": secrets.token_urlsafe(24), "born": now, "seen": now, "left": None, "tab": tab, "browser": browser,
+                    p = self.now = {"token": secrets.token_urlsafe(24), "secret": secrets.token_urlsafe(24), "n": 0, "born": now, "seen": now, "left": None, "tab": tab, "browser": browser,
                                     "media": None, "part": 0, "playing": False, "t": 0.0, "at": now, "rate": 1.0}
                 if not p or (p["tab"] != tab and not (sent.get("take") is True and (p["browser"] == browser or op == "start"))):
                     return self.for_owner(browser, tab)   # it goes on in another tab
@@ -161,7 +175,7 @@ class Party:
         playing = sent.get("playing") is True
         other = media != p["media"]
         moved = abs(self.place(p, now) - t) > JUMP[media["kind"]] or not playing and abs(p["t"] - t) > 0.05
-        p.update(tab=tab, browser=browser, seen=now, left=None)
+        p.update(tab=tab, browser=browser, seen=now, left=None, n=amount(sent.get("n"), 0, 1e12, 0))
         if other:
             p["part"] += 1
         if other or moved or playing != p["playing"] or rate != p["rate"] or before == "away":
@@ -187,7 +201,7 @@ class Party:
 
     def present(self):
         now = time.time()
-        for g in [g for g, at in self.guests.items() if now - at > GUEST_GONE]:
+        for g in [g for g, (at, _) in self.guests.items() if now - at > GUEST_GONE]:
             del self.guests[g]
             self.turns.pop(g, None)
         return self.guests
@@ -197,16 +211,32 @@ class Party:
         p = self.current()
         return p if p and isinstance(token, str) and secrets.compare_digest(token.encode("utf-8", "replace"), p["token"].encode()) else None
 
-    def join(self, token, guest):
-        """None: no such party; False: full; True: in."""
+    @staticmethod
+    def signed(p, name):
+        return name + hmac.new(p["secret"].encode(), name.encode(), hashlib.sha256).hexdigest()[:24]
+
+    def known(self, token, guest):
+        """The party, when this guest's name is one it gave out itself (also before a restart)."""
+        p = self.admits(token)
+        ok = p and isinstance(guest, str) and NAME.fullmatch(guest) and hmac.compare_digest(guest, self.signed(p, guest[:16]))
+        return p if ok else None
+
+    def join(self, token, guest="", address=""):
+        """A name for this guest, or the one they have. None: no such party; False: full."""
         with self.news:
-            if not self.admits(token):
+            p = self.admits(token)
+            if not p:
                 return None
-            present = self.present()
-            if guest not in present and len(present) >= GUESTS:
-                return False
-            present[guest] = time.time()
-            return True
+            if not self.known(token, guest):
+                guest = self.signed(p, secrets.token_urlsafe(12))
+            return self.seat(guest, address) and guest
+
+    def seat(self, guest, address):
+        present = self.present()
+        if guest not in present and (len(present) >= GUESTS or sum(a == address for _, a in present.values()) >= SAME_ADDRESS):
+            return False
+        present[guest] = (time.time(), address)
+        return True
 
     def view(self, p):
         now = time.time()
@@ -216,26 +246,31 @@ class Party:
         return {"v": f"{self.boot}.{self.count}.{status}", "now": now, "status": status, "t": round(t, 3), "at": now, "rate": p["rate"],
                 "part": p["part"], "media": p["media"], **({"left": max(0, round(p["seen"] + HOST_GONE - now))} if status == "away" else {})}
 
-    def watch(self, token, guest, seen, wait):
-        """The party as a guest sees it: at once when it is not what `seen` says, else when it changes or after `wait`."""
+    def watch(self, token, guest, seen, wait, address=""):
+        """None: not (or no longer) a guest; False: full; else the party as a guest sees it: at once when it is not what `seen` says, else when it changes or after `wait`."""
         until = time.monotonic() + wait
         with self.news:
-            if self.join(token, guest):
+            if self.known(token, guest) and self.seat(guest, address):
                 turn = self.turns[guest] = self.turns.get(guest, 0) + 1
             while True:
-                joined = self.join(token, guest)
-                if not joined:
-                    return joined
+                if not self.known(token, guest):
+                    return None
+                if not self.seat(guest, address):
+                    return False
                 view = self.view(self.now)
                 left = until - time.monotonic()
                 if view["v"] != seen or left <= 0 or self.turns.get(guest) != turn:
                     return view
                 self.news.wait(min(1.0, left))   # a second at most: time alone ends things too
 
+    def is_guest(self, token, guest):
+        with self.news:
+            return self.known(token, guest) is not None
+
     def may_fetch(self, token, guest, source):
         """Whether this guest may have the video of this source now: only the one being played."""
         with self.news:
-            p = self.admits(token)
+            p = self.known(token, guest)
             media = p and p["media"]
             if not media or media["kind"] != "file" or FILE_URL.fullmatch(media["url"])[1] != source:
                 return False

@@ -24,10 +24,11 @@ window.Party = (() => {
 .pty button:hover{background:var(--hover)}.pty button.go{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.pty button.end{color:var(--bad)}
 .pty-btn.pty-on{color:var(--accent)!important}`;
     const ICON = '<svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.4 3-5 6-5s5.400 1.600 6 5M16 5.300a3.200 3.200 0 0 1 0 5.400M17.500 14.300c2 .7 3.200 2.300 3.500 4.700"/></svg>';
-    let src = null, key = "", party = { on: false }, btn = null, sheet = null, queue = Promise.resolve(), timer = 0, beat = 0, lag = 0, held = false, trouble = false;
+    let src = null, key = "", party = { on: false }, btn = null, sheet = null, queue = Promise.resolve(), timer = 0, beat = 0, lag = 0, held = false, trouble = false, count = 0, leaving = 0;
     let last = null, claim = false;   // what was last told; a party of this browser that this page has yet to take over
 
     const here = () => party.on && party.here;
+    const playing = () => { const s = src?.media() && src.state(); return !!s && (s.playing || s.t === null); };
     const link = () => `${HOST}/#${party.token}`;
 
     async function call(options) {
@@ -43,13 +44,15 @@ window.Party = (() => {
     }
     /** What is told, one after another so that an older word never lands on a newer one. */
     function tell(op, take = false) {
-        const mine = src;
+        const mine = src, rest = op === "rest" && last;   // rest: the player closed, everyone waits where it was
+        if (rest) op = "play";
         return queue = queue.catch(() => {}).then(async () => {
-            if (op === "play" && src !== mine) return;
+            if (op === "play" && src !== mine && !rest) return;
             if (!key) await look();
             for (let again = 0; ; again++) {
-                const body = { op, tab, key };
-                if (op !== "end") {
+                const body = { op, tab, key, n: ++count };
+                if (rest) Object.assign(body, { media: rest.media, playing: false, rate: rest.rate, t: rest.t || 0 });
+                else if (op !== "end") {
                     // Between two episodes there is nothing to show yet: everyone waits where the last one was.
                     const media = mine.media();
                     if (!media && !last) return;
@@ -75,8 +78,9 @@ window.Party = (() => {
         timer = setTimeout(() => { timer = 0; if (src && (here() || claim && src.media())) tell("play", claim).catch(() => {}); }, 60);
     }
     function goodbye() {
+        clearTimeout(leaving);
         if (!here()) return;
-        try { navigator.sendBeacon(HOST + "/host", JSON.stringify({ op: "leave", tab, key })); } catch {}
+        try { navigator.sendBeacon(HOST + "/host", JSON.stringify({ op: "leave", tab, key, n: ++count })); } catch {}
         party = { ...party, here: false };
     }
 
@@ -150,7 +154,9 @@ window.Party = (() => {
     async function attach(next) {
         if (!able) return;
         close();
-        src = next; held = claim = false; last = null;
+        clearTimeout(leaving);
+        src = next; held = claim = false;
+        if (!here()) last = null;
         if (!(await Promise.resolve(next.ready).catch(() => false)) || src !== next) return;
         if (!document.getElementById("pty-css")) { const s = document.createElement("style"); s.id = "pty-css"; s.textContent = css; document.head.append(s); }
         btn?.remove();
@@ -163,11 +169,22 @@ window.Party = (() => {
         draw();
         resume();
         clearInterval(beat);
-        beat = setInterval(poke, 5000);
+        beat = setInterval(() => {
+            // Another tab of this browser took the party over and has closed: it goes on here, if something plays.
+            if (!here() && party.on && party.mine && !claim) look().then(() => { claim = party.on && party.mine && party.away && playing(); draw(); poke(); }, () => {});
+            else poke();
+        }, 5000);
     }
     function detach() {
         if (!src) return;
-        goodbye(); close();
+        close();
+        // Often the next player opens at once (another title, another source): only then has nobody left.
+        if (here() && last) {
+            const s = src.media() && src.state();
+            if (s && s.t !== null) last.t = s.t;
+            tell("rest").catch(() => {});
+            leaving = setTimeout(goodbye, 10000);
+        } else goodbye();
         src = null; claim = false; clearInterval(beat); btn?.remove(); btn = null;
     }
     return { attach, detach, poke, get on() { return here(); } };

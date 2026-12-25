@@ -364,6 +364,38 @@ class Party(unittest.TestCase):
         self.assertNotEqual(self.start(), link)
         self.sees(self.guest(link, tap=False), lambda s: "is over" in s["says"])
 
+    def test_another_tab_takes_it_and_gives_it_back(self):
+        self.anime()
+        g = self.guest(self.start())
+        self.sees(g, lambda s: s["t"] and s["t"] > 1)
+        other = self.tab(self.owner.context)
+        self.anime(3, other)
+        self.sees(g, lambda s: s["sub"] == "Episode 3" and s["paused"] is False, 20)
+        other.close()
+        self.sees(g, lambda s: s["sub"] == "Episode 1" and s["paused"] is False and not s["says"], 25)
+        self.together(g)
+
+    def test_the_player_closed_and_another_opened(self):
+        self.anime()
+        g = self.guest(self.start())
+        self.sees(g, lambda s: s["t"] and s["t"] > 1)
+        self.owner.click("#closePlayer")
+        self.sees(g, lambda s: s["says"] == "Paused", 3)
+        self.owner.wait_for_timeout(5000)
+        self.assertEqual(g.evaluate(GUEST)["says"], "Paused")             # not yet "stepped away"
+        self.owner.click('#eps [data-ep="2"]')
+        self.sees(g, lambda s: s["sub"] == "Episode 2" and s["paused"] is False and not s["says"], 20)
+        self.together(g)
+        self.owner.click("#closePlayer")
+        self.sees(g, lambda s: "stepped away" in s["says"], 20)
+
+    def test_a_browser_without_cookies_is_told(self):
+        self.anime()
+        page = self.device()
+        page.route("**/state*", lambda r: r.fulfill(status=404, body="Not found"))   # what a guest without the cookie gets
+        page.goto(self.start())
+        self.sees(page, lambda s: "cookies" in s["says"], 15)
+
     def test_the_wrong_links(self):
         self.anime()
         link = self.start()

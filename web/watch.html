@@ -60,7 +60,14 @@ let state = null, tapped = false, over = false;
 // ---- the shared clock ----
 // The state says where the picture was at the server's time `at`; `skew` is the server's clock minus ours, from the
 // quickest answer so far.
-let skew = 0, best = Infinity;
+let skew = 0, best = Infinity, drift = Date.now() - performance.now();
+// Asleep, a device may stop the clock used here while the other one goes on: then it is set anew.
+function slept() {
+    const now = Date.now() - performance.now();
+    if (Math.abs(now - drift) < 500) return false;
+    drift = now; best = Infinity;
+    return true;
+}
 function clock(now, sent, got) {
     const trip = got - sent;
     if (trip > best * 1.5 + 0.02) { best *= 1.02; return; }
@@ -221,28 +228,36 @@ $('#tap').addEventListener('click', () => {
 $('#full').addEventListener('click', () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); });
 
 let lost = false;
+let asking = null;
 async function ask(path, options, limit) {
-    const sent = time(), r = await fetch(path, {cache: 'no-store', signal: AbortSignal.timeout?.(limit), ...options});
-    const d = await r.json().catch(() => ({}));
-    return {status: r.status, d, sent, got: time()};
+    const stop = asking = new AbortController(), timer = setTimeout(() => stop.abort(), limit);
+    try {
+        const sent = time(), r = await fetch(path, {cache: 'no-store', signal: stop.signal, ...options});
+        const d = await r.json().catch(() => ({}));
+        return {status: r.status, d, sent, got: time()};
+    } finally { clearTimeout(timer); }
 }
 async function run() {
     if (!/^[\w-]{32}$/.test(token)) return end('This link is not complete', 'Ask for it again.');
-    let joined = false, seen = '', looked = 0;
+    let joined = false, seen = '', looked = 0, refused = 0;
     while (!over) {
         try {
             let r;
             if (!joined) r = await ask('/join', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token})}, 15000);
             else {
-                const quick = time() - looked > 60;   // now and then one that is answered at once, to set the clock by
+                const quick = slept() || best === Infinity || time() - looked > 60;   // now and then one that is answered at once, to set the clock by
                 r = await ask('/state' + (seen && !quick ? '?v=' + encodeURIComponent(seen) : ''), {}, 40000);
                 if (r.status === 200) {
+                    refused = 0;
                     if (!seen || quick) { looked = time(); clock(r.d.now, r.sent, r.got); }
                     state = r.d; seen = state.v;
                 }
             }
             if (r.status === 410) return end('This watch party is over', 'The link does not work any more.');
-            if (r.status === 404 && joined) joined = false;
+            if (r.status === 404 && joined) {   // joined, and yet unknown: the cookie was not kept
+                joined = false;
+                if (++refused > 2) return end('This browser does not keep cookies for this page', 'Allow them for it, then open the link again.');
+            }
             else if (r.status === 429 && r.d.error === 'full') { say('This watch party is full', 'Trying again…'); state = null; seen = ''; joined = false; await sleep(8000); continue; }
             else if (r.status !== 200) throw new Error();
             else if (!joined) joined = true;
@@ -253,6 +268,7 @@ async function run() {
     }
 }
 setInterval(draw, 250);
+addEventListener('visibilitychange', () => { if (!document.hidden && slept()) asking?.abort(); });
 run();
 </script>
 </body>

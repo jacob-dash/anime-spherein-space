@@ -1505,8 +1505,11 @@ relays = {}   # guest visitor -> video requests passing through right now
 
 
 def relay_start(visitor):
+    party = visitor.startswith("watch:")   # a watch party's guest: a share of their own, inside the one for all
+    each, most = (4, 20) if party else (GUEST_RELAYS, GUEST_RELAYS_ALL)
     with relay_lock:
-        if relays.get(visitor, 0) >= GUEST_RELAYS or sum(relays.values()) >= GUEST_RELAYS_ALL:
+        same = sum(n for who, n in relays.items() if who.startswith("watch:") == party)
+        if relays.get(visitor, 0) >= each or same >= most or sum(relays.values()) >= GUEST_RELAYS_ALL:
             return False
         relays[visitor] = relays.get(visitor, 0) + 1
         return True
@@ -1826,8 +1829,8 @@ def make_source(stream):
 WATCH_HOST = os.environ.get("ANIMEVIEWER_WATCH_HOST", "watch.spherein.space").strip().lower()   # empty: no parties
 WATCH_COOKIE, WATCH_BROWSER = "__Host-watch", "__Host-watch-owner"
 WATCH_WAIT = 25            # a guest's question is answered after this long at the latest
-WATCH_FILES = {   # all a guest can load besides the page itself
-    "/sphere-ui.css": OPEN["/sphere-ui.css"], "/icon.svg": OPEN["/icon.svg"],
+WATCH_OPEN = {"/sphere-ui.css": OPEN["/sphere-ui.css"], "/icon.svg": OPEN["/icon.svg"]}   # with the page itself, all a stranger gets
+WATCH_FILES = {   # the player's, for guests
     **{path: found for path, found in STATIC.items() if path not in OWNER_ONLY_STATIC}}
 party_writer = ThreadPoolExecutor(max_workers=1)   # in order, and never while a guest waits
 join_budget = Budget(20, 1 / 6)      # per address: links tried
@@ -1835,16 +1838,39 @@ watch_budget = Budget(240, 4)        # per address: everything else but video (o
 
 
 def load_party():
-    if not DB.health() and not (time.monotonic() - STARTED < 15 and DB.ready.wait(5)):
+    if not DB.health():
         raise Problem(503, "Just a moment.")
     return settings.get("party")
 
 
 def save_party(doc):
-    doc = json.loads(json.dumps(doc)) if doc else None
-    party_writer.submit(stored, "party", lambda: settings.put("party", doc) if doc else settings.delete("party"))
+    global party_newest
+    party_newest = mine = json.dumps(doc) if doc else ""
+    party_writer.submit(write_party, mine)
 
 
+def write_party(mine):
+    """Until it is written, or something newer is to be: an ended party must not come back with a restart."""
+    while mine is party_newest:
+        try:
+            if DB.health():
+                return settings.put("party", json.loads(mine)) if mine else settings.delete("party")
+        except Exception as e:   # noqa: BLE001 - tried again
+            log(f"[party] not kept yet: {type(e).__name__}")
+        time.sleep(2)
+    return None
+
+
+def open_party():
+    while True:
+        try:
+            return party.open()
+        except Exception as e:   # noqa: BLE001 - until then its guests and the owner are told to wait (503)
+            log(f"[party] not read yet: {type(e).__name__}")
+            time.sleep(1)
+
+
+party_newest = None
 party = watch_party.Party(load_party, save_party)
 
 
@@ -2428,6 +2454,13 @@ SIDE_EFFECT_GETS = ("/api/match", "/api/episodes", "/api/play", "/api/play/more"
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "AnimeViewer"
+
+    def send_header(self, key, value):
+        # The watch host does not say what is behind it.
+        if key in ("Server", "X-Answered-By") and self.server.watch_host and (getattr(self, "headers", None) or {}).get("Host", "").lower() == self.server.watch_host:
+            return
+        super().send_header(key, value)
+
     sys_version = ""
     timeout = 120   # idle keep-alive connections are closed instead of holding a thread forever
 
@@ -2612,7 +2645,10 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         host = self.headers.get("Host", "").lower()
         if server.watch_host and host == server.watch_host:
-            return self.watch_route()
+            try:
+                return self.watch_route()
+            except watch_party.NotYet:
+                raise Problem(503, "Just a moment.") from None
         if host not in server.hosts:
             self.close_connection = True
             return self.json(403, {"error": "forbidden"})
@@ -2828,26 +2864,30 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Origin") != f"https://{self.server.watch_host}":
                 return self.send(403, "Forbidden")
             join_budget.take(self.visitor(), 1)
-            token, (kept, _, guest) = self.body().get("token"), self.cookie(WATCH_COOKIE).partition(".")
-            if not (kept == token and watch_party.NAME.fullmatch(guest)):
-                guest = secrets.token_urlsafe(12)
-            joined = party.join(token, guest)
-            if not joined:
-                return self.json(*((410, {"error": "ended"}) if joined is None else (429, {"error": "full"})))
+            token = self.body().get("token")
+            guest = party.join(token, self.cookie(WATCH_COOKIE).partition(".")[2], self.visitor())
+            if not guest:
+                return self.json(*((410, {"error": "ended"}) if guest is None else (429, {"error": "full"})))
             return self.json(200, {}, {"Set-Cookie": f"{WATCH_COOKIE}={token}.{guest}; Path=/; Max-Age={watch_party.LONGEST}; Secure; HttpOnly; SameSite=Strict"})
         if path == "/":
             return self.file(WEB / "watch.html", "text/html; charset=utf-8", "private, no-cache", csp=WATCH_CSP)
+        if path in WATCH_OPEN:
+            return self.file(*WATCH_OPEN[path])
+        token, _, guest = self.cookie(WATCH_COOKIE).partition(".")
+        known = path in ("/state", "/player.html") or path in WATCH_FILES or path.startswith("/m/")
+        if not known or not watch_party.NAME.fullmatch(guest) or self.from_elsewhere():
+            return self.send(404, "Not found")
+        if not path.startswith("/m/"):
+            watch_budget.take(self.visitor(), 1)
+        if path != "/state" and not party.is_guest(token, guest):
+            return self.send(404, "Not found")
         if path == "/player.html":
             return self.file(PLAYERS / "librewolf-player.html", "text/html; charset=utf-8", "private, no-cache", guest_player_page, PLAYER_CSP)
         if path in WATCH_FILES:
-            return self.file(*WATCH_FILES[path], big=path in STATIC)
-        token, _, guest = self.cookie(WATCH_COOKIE).partition(".")
-        if path not in ("/state",) and not path.startswith("/m/") or not watch_party.NAME.fullmatch(guest) or self.from_elsewhere():
-            return self.send(404, "Not found")
+            return self.file(*WATCH_FILES[path], big=True)
         if path == "/state":
-            watch_budget.take(self.visitor(), 1)
             seen = (query.get("v") or [""])[0]
-            view = party.watch(token, guest, seen, WATCH_WAIT if seen and method != "HEAD" else 0)
+            view = party.watch(token, guest, seen, WATCH_WAIT if seen and method != "HEAD" else 0, self.visitor())
             if not view:
                 return self.json(*((410, {"error": "ended"}) if view is None else (429, {"error": "full"})))
             return self.json(200, view)
@@ -2858,7 +2898,7 @@ class Handler(BaseHTTPRequestHandler):
         if not relay_start(visitor):
             return self.send(429, "Too many videos at once", extra={**MEDIA_CSP, "Retry-After": "2"})
         try:
-            return self.media(path, (query.get("relay") or [""])[0] == "1", may)
+            return self.media(path, True, may)   # all of it from here: a CDN's own address would go on working after the party
         finally:
             relay_end(visitor)
 
@@ -3100,6 +3140,8 @@ def main():
     server.hosts = {server.hostname, f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
     server.watch_host = WATCH_HOST
     server.watch_origins = {f"https://{server.hostname}", "https://" + server.hostname.replace("anime.", "west.", 1)}
+    if WATCH_HOST:
+        threading.Thread(target=open_party, name="party", daemon=True).start()
     server.gate = Gate()
     server.local_token = local_token()
     ERRORS.install().start()

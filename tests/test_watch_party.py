@@ -29,12 +29,15 @@ class Rules(unittest.TestCase):
         fake.start()
         self.addCleanup(fake.stop)
         self.party = watch_party.Party(lambda: None, lambda doc: self.kept.append(json.dumps(doc)))
+        self.party.open()
+        self.name = ""
 
     def tell(self, op="play", tab=TAB, browser="b1", t=10, playing=True, media=None, **more):
         return self.party.steer(browser, {"op": op, "tab": tab, "media": media or file_media(), "t": t, "playing": playing, **more})
 
-    def see(self, guest="guest-001"):
-        return self.party.watch(self.token, guest, "", 0)
+    def see(self):
+        self.name = self.party.join(self.token, self.name) or self.name
+        return self.party.watch(self.token, self.name, "", 0)
 
     def begin(self, **more):
         self.token = self.tell("start", **more)["token"]
@@ -102,7 +105,7 @@ class Rules(unittest.TestCase):
         old = self.token
         self.begin()
         self.assertNotEqual(old, self.token)
-        self.assertIsNone(self.party.join(old, "guest-001"))
+        self.assertIsNone(self.party.join(old))
 
     def test_another_browser_takes_over_only_when_told_to(self):
         self.begin()
@@ -117,13 +120,38 @@ class Rules(unittest.TestCase):
 
     def test_full(self):
         self.begin()
-        for i in range(watch_party.GUESTS):
-            self.assertTrue(self.party.join(self.token, f"guest-{i:03}"))
-        self.assertIs(self.party.join(self.token, "guest-late"), False)
+        names = [self.party.join(self.token, address=f"192.0.2.{i}") for i in range(watch_party.GUESTS)]
+        self.assertEqual(len(set(names)), watch_party.GUESTS)
+        self.assertIs(self.party.join(self.token), False)
         self.clock += 30
-        self.party.join(self.token, "guest-000")
+        self.assertEqual(self.party.join(self.token, names[0]), names[0])
         self.clock += 30                                        # the others have gone
-        self.assertTrue(self.party.join(self.token, "guest-late"))
+        self.assertTrue(self.party.join(self.token))
+
+    def test_one_address_does_not_take_every_place(self):
+        self.begin()
+        self.assertTrue(all(self.party.join(self.token, address="192.0.2.1") for _ in range(watch_party.SAME_ADDRESS)))
+        self.assertIs(self.party.join(self.token, address="192.0.2.1"), False)
+        self.assertTrue(self.party.join(self.token, address="192.0.2.2"))
+
+    def test_a_made_up_name_is_nobody(self):
+        self.begin()
+        for name in ("guest-001", "", "A" * 40, "A" * 16 + "0" * 24, None):
+            self.assertIsNone(self.party.watch(self.token, name, "", 0))
+            self.assertFalse(self.party.may_fetch(self.token, name, "A" * 12))
+            self.assertFalse(self.party.is_guest(self.token, name))
+        self.assertEqual(self.party.guests, {})
+
+    def test_words_that_come_late(self):
+        self.begin(n=1)
+        self.tell(n=5)
+        self.tell("leave", n=4)
+        self.clock += 6
+        self.assertEqual(self.see()["status"], "playing")
+        self.tell("leave", n=7)
+        self.tell(n=6)
+        self.clock += 6
+        self.assertEqual(self.see()["status"], "away")
 
     def test_media(self):
         bad = [None, {}, {"kind": "x", "url": "/m/a/b"}, file_media("short"), file_media(key="../../etc/pw"), {**EMBED, "url": "javascript:alert(1)"},
@@ -139,16 +167,20 @@ class Rules(unittest.TestCase):
 
     def test_after_a_restart_it_goes_on(self):
         self.begin()
+        name = self.party.join(self.token)
         again = watch_party.Party(lambda: json.loads(self.kept[-1]), lambda doc: None)
-        self.assertTrue(again.join(self.token, "guest-001"))
+        again.open()
+        self.assertEqual(again.watch(self.token, name, "", 0)["status"], "playing")   # the same guest, without joining again
 
     def test_an_unknown_store_is_neither_no_party_nor_a_new_one(self):
         def down():
             raise RuntimeError("down")
         party = watch_party.Party(down)
-        for _ in range(2):
-            with self.assertRaises(RuntimeError):
-                party.for_owner("b1")
+        with self.assertRaises(RuntimeError):
+            party.open()
+        for ask in (lambda: party.for_owner("b1"), lambda: party.join("A" * 32), lambda: party.steer("b1", {"op": "end", "tab": TAB})):
+            with self.assertRaises(watch_party.NotYet):
+                ask()
 
 
 class Host(unittest.TestCase):
@@ -175,6 +207,7 @@ class Host(unittest.TestCase):
         for budget in (server.join_budget, server.watch_budget):
             budget.seen.clear()
         server.party = watch_party.Party()
+        server.party.open()
         # What one source made reachable, and what another did.
         self.now, self.other = (server.make_source({"stream_url": f"https://{n}.example/a/master.m3u8", "headers": {}})[1] for n in ("one", "two"))
         self.key = None
@@ -190,8 +223,8 @@ class Host(unittest.TestCase):
         return self.ask("/host", "POST", {"Origin": ANIME, "Content-Type": "text/plain"}, {
             "op": op, "tab": TAB, "key": self.key, "t": 5, "playing": True, "media": {**file_media(), "url": (source or self.now)["url"]}, **more})
 
-    def join(self, token):
-        status, headers, _ = self.ask("/join", "POST", {"Origin": f"https://{WATCH}"}, {"token": token})
+    def join(self, token, address="192.0.2.9"):
+        status, headers, _ = self.ask("/join", "POST", {"Origin": f"https://{WATCH}", "X-Real-IP": address}, {"token": token})
         return status, {"Cookie": headers.get("Set-Cookie", "").split(";")[0]}
 
     def test_a_guest_from_link_to_end(self):
@@ -261,7 +294,7 @@ class Host(unittest.TestCase):
         self.assertEqual(self.ask("/join", "POST", {"Origin": ANIME}, {"token": token})[0], 403)
         self.assertEqual(self.ask("/join", "POST", {}, {"token": token})[0], 403)
         self.assertEqual([self.join(t)[0] for t in ("", "x", None, 5, token[:-1], "\u00fc" * 32)], [410] * 6)
-        self.assertEqual([self.join(token)[0] for _ in range(watch_party.GUESTS + 1)], [200] * watch_party.GUESTS + [429])
+        self.assertEqual([self.join(token, f"192.0.2.{i}")[0] for i in range(watch_party.GUESTS + 1)], [200] * watch_party.GUESTS + [429])
         while (status := self.join("x")[0]) == 410:
             pass
         self.assertEqual(status, 429)                           # tries are counted
@@ -319,15 +352,46 @@ class Host(unittest.TestCase):
         raw = b'<html><meta charset="utf-8"><script>let a;</script>\n</html>'
         (base.TMP / "librewolf-player.html").write_bytes(raw)
         with mock.patch.object(server, "PLAYERS", base.TMP), mock.patch.dict(server._assets, clear=True):
-            pages = [self.ask("/"), self.ask("/player.html")]
+            _, guest = self.join(self.owner("start")[2]["token"])
+            pages = [self.ask("/"), self.ask("/player.html", headers=guest)]
+            for path in ("/player.html", "/hls.min.js"):          # a stranger gets no more than the page itself
+                for headers in ({}, {"Cookie": "__Host-watch=" + "A" * 32 + "." + "B" * 40}):
+                    self.assertEqual(self.ask(path, headers=headers)[0], 404)
             owners = self.request("/player.html", who="owner")[2]
         for status, headers, body in pages:
             self.assertEqual(status, 200)
             self.assertIn("sha256-", headers["Content-Security-Policy"])
             self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+            self.assertFalse({"Server", "X-Answered-By"} & set(headers))
             self.assertFalse(b'src="/tv.js' in body)
         self.assertIn("frame-ancestors 'none'", self.ask("/")[1]["Content-Security-Policy"])
         self.assertTrue(b'src="/tv.js' in owners)   # the owner's keeps its remote control
+
+    def test_while_the_database_has_not_answered(self):
+        server.party = watch_party.Party()
+        self.assertEqual(self.join("A" * 32)[0], 503)
+        self.assertEqual(self.ask("/host", headers={"Origin": ANIME}, who=base.assertion(host=WATCH))[0], 503)
+
+    def test_an_end_is_written_when_the_database_is_back(self):
+        up, kept = [False], {"party": "old"}
+        with mock.patch.object(server.DB, "health", lambda: up[0]), mock.patch.object(server.time, "sleep", lambda _: up.__setitem__(0, True)), \
+                mock.patch.object(server.settings, "delete", kept.pop):
+            server.save_party({"a": 1})
+            server.save_party(None)
+            server.party_writer.submit(lambda: None).result(5)
+        self.assertEqual(kept, {})
+
+    def test_the_relay_share_of_party_guests(self):
+        got = []
+        try:
+            for who in ("watch:a", "watch:b", "watch:c", "watch:d", "watch:e", "watch:f"):
+                got += [who for _ in range(6) if server.relay_start(who)]
+            self.assertEqual((got.count("watch:a"), len(got)), (4, 20))
+            self.assertTrue(server.relay_start("192.0.2.7"))   # a guest link still gets its own
+            got.append("192.0.2.7")
+        finally:
+            for who in got:
+                server.relay_end(who)
 
     def test_no_party_host_unless_asked_for(self):
         with mock.patch.object(self.site, "watch_host", ""):

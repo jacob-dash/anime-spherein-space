@@ -153,9 +153,9 @@ else. They have volume, subtitles and fullscreen; play, pause, place, speed and 
   sites and take no commands: one that reports its position and takes a start time is closed on pause and opened again at the
   owner's place, to a few seconds; one that reports nothing cannot be followed, and both sides are told so. Live sports only
   start and stop together.
-- **Six guests at most.** Video from here goes through the server's own upload: measured on two shows, 0.7 to 1.8 Mbit/s for each
+- **Six guests at most**, three behind one address. Video from here goes through the server's own upload: measured on two shows, 0.7 to 1.8 Mbit/s for each
   guest (they get at most 720p where a source has several sizes) and about 0.1 MB of memory, against 12 to 21 Mbit/s of upload.
-  West's players cost nothing here.
+  West's players cost nothing here. Guests get at most 20 of the relay's connections.
 
 How it is built: [`web/party.js`](web/party.js) (the same file in both repos) tells `POST /host` on the watch host what plays, every 5
 seconds and at every change. [`watch_party.py`](watch_party.py) keeps the one party, in memory and as one settings row. Guests
@@ -164,10 +164,11 @@ open to signed-out visitors, with these routes and 404 for all others:
 
 | Method | Path | Who | Purpose |
 | --- | --- | --- | --- |
-| GET | `/`, `/player.html`, the player's files | anyone | The guest page. The token is after `#`, which no browser sends. |
+| GET | `/`, two small files | anyone | The guest page. The token is after `#`, which no browser sends. |
+| GET | `/player.html`, the player's files | guest | The player, without the owner's controls. |
 | POST | `/join` | the link | Trades the token for a cookie (`HttpOnly`, `SameSite=Strict`). 20 tries per address, then one every 6 s. |
 | GET | `/state[?v=]` | guest | What plays and where; waits up to 25 s for news. |
-| GET | `/m/{source}/{n}` | guest | Only addresses of the source being played now. A running transfer is cut when that changes. |
+| GET | `/m/{source}/{n}` | guest | Only addresses of the source being played now, all of it relayed (never a CDN's own address). A running transfer is cut when that changes. |
 | GET, POST | `/host` | owner | From the two sites' pages only. The gateway vouches for the owner on the GET, which gives a key for 15 minutes; the POSTs bring the key. |
 
 ## Requirements
