@@ -22,7 +22,7 @@ window.Party = (() => {
 .pty input{flex:1;min-width:0;height:38px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text-2);font:13px var(--font)}
 .pty button{min-height:38px;padding:0 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel-2);color:var(--text);font:600 13.5px var(--font);cursor:pointer}
 .pty button:hover{background:var(--hover)}.pty button.go{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}.pty button.end{color:var(--bad)}
-.pty-btn.live{color:var(--accent)!important}`;
+.pty-btn.pty-on{color:var(--accent)!important}`;
     const ICON = '<svg class="i" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.4 3-5 6-5s5.400 1.600 6 5M16 5.300a3.200 3.200 0 0 1 0 5.400M17.500 14.300c2 .7 3.200 2.300 3.500 4.700"/></svg>';
     let src = null, key = "", party = { on: false }, btn = null, sheet = null, queue = Promise.resolve(), timer = 0, beat = 0, lag = 0, held = false, trouble = false;
     let last = null, claim = false;   // what was last told; a party of this browser that this page has yet to take over
@@ -83,7 +83,7 @@ window.Party = (() => {
     // ---- the button and its sheet ----
     function draw() {
         if (!btn) return;
-        btn.classList.toggle("live", here());
+        btn.classList.toggle("pty-on", here());
         btn.querySelector(".lbl").textContent = here() ? `Party (${party.guests})` : "Watch party";
         btn.title = here() ? "Watch party: on" : "Watch party";
         if (sheet) fill();
