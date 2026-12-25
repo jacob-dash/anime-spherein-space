@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1b1a18">
+<meta name="color-scheme" content="dark">
+<title>Watch party</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/sphere-ui.css">
+<style>
+html, body { height: 100%; }
+body { margin: 0; background: #000; color: var(--text); font: 15px/1.45 var(--font); display: flex; flex-direction: column; height: 100dvh; overflow: hidden; -webkit-font-smoothing: antialiased; }
+[hidden] { display: none !important; }
+#bar { flex: none; display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 6px max(14px, env(safe-area-inset-right)) 6px max(14px, env(safe-area-inset-left)); background: var(--bg); border-bottom: 1px solid var(--line); }
+#what { flex: 1; min-width: 0; }
+#what b, #what small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#what b { font-size: 15px; }
+#what small { font-size: 12.5px; color: var(--text-2); }
+#says { flex: none; font-size: 13px; color: var(--text-2); }
+button { flex: none; min-height: 38px; padding: 0 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2); color: var(--text); font: 600 14px/1 var(--font); cursor: pointer; }
+button:hover { background: var(--hover); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { min-height: 46px; padding: 0 28px; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-size: 16px; }
+#full { width: 38px; padding: 0; display: grid; place-items: center; }
+#full svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+#stage { position: relative; flex: 1; min-height: 0; }
+#stage iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #000; }
+#cover { position: absolute; inset: 0; z-index: 2; display: grid; place-content: center; justify-items: center; gap: 16px; padding: 20px; text-align: center; background: #000; }
+#cover.over { background: rgba(0, 0, 0, .55); pointer-events: none; }
+#cover b { font-size: 18px; }
+#cover p { margin: 0; max-width: 34ch; color: var(--text-2); }
+@media (max-height: 460px) and (orientation: landscape) { #bar { position: absolute; z-index: 3; top: 0; left: 0; right: 0; background: none; border: 0; pointer-events: none; } #bar button { pointer-events: auto; } #what, #says { display: none; } }
+@media (max-width: 460px) { #bar { flex-wrap: wrap; } #says { order: 3; width: 100%; } #says:empty { display: none; } }
+</style>
+</head>
+<body>
+<header id="bar">
+    <div id="what"><b id="title">Watch party</b><small id="sub"></small></div>
+    <span id="says" role="status"></span>
+    <button id="catch" type="button" hidden>Catch up</button>
+    <button id="full" type="button" aria-label="Fullscreen" title="Fullscreen" hidden><svg viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5"/></svg></button>
+</header>
+<main id="stage">
+    <iframe id="own" title="Video player" allow="autoplay; fullscreen; picture-in-picture" hidden></iframe>
+    <div id="cover"><b id="big">Joining…</b><p id="small"></p><button id="tap" class="primary" type="button" hidden>Tap to join</button></div>
+</main>
+<script>
+'use strict';
+// A guest of a watch party. The token is in the address after "#", which browsers send to nobody: not to this server,
+// not to a log, not to the players in the frame. It is traded for a cookie once, by POST.
+const $ = s => document.querySelector(s);
+const own = $('#own');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const token = location.hash.slice(1);
+let state = null, tapped = false, over = false;
+
+// ---- the shared clock ----
+// The state says where the picture was at the server's time `at`; `skew` is the server's clock minus ours, from the
+// quickest answer so far.
+let skew = 0, best = Infinity;
+function clock(now, sent, got) {
+    const trip = got - sent;
+    if (trip > best * 1.5 + 0.02) { best *= 1.02; return; }
+    best = trip; skew = now - (sent + got) / 2;
+}
+const time = () => performance.now() / 1000;
+const place = () => state.t + (state.status === 'playing' ? Math.max(0, time() + skew - state.at) * state.rate : 0);
+
+// ---- what is said ----
+function say(big, small = '', {button = false, through = false} = {}) {
+    $('#cover').hidden = !big; $('#cover').classList.toggle('over', through);
+    $('#big').textContent = big; $('#small').textContent = small; $('#tap').hidden = !button;
+    // In fullscreen only the player's frame is seen: it says the same.
+    const win = playerWindow();
+    if (win?.document.fullscreenElement) win.mediaMessage(big);
+}
+const hold = () => state.status === 'away' ? ['Paused, the host stepped away', `The party ends if they are not back in ${Math.max(1, Math.ceil(state.left / 60))} min.`] : ['Paused', ''];
+function end(big, small) {
+    over = true; state = null;
+    embed.stop(); unloadOwn();
+    own.remove();
+    document.title = 'Watch party'; $('#title').textContent = 'Watch party'; $('#sub').textContent = $('#says').textContent = '';
+    $('#catch').hidden = $('#full').hidden = true;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    say(big, small);
+}
+
+// ---- our own player (anime): exact ----
+let ownReady = null, ownPart = '', ownFailed = 0, blocked = false, lastSeek = 0, seekCost = 0, seekFrom = 0;
+const playerWindow = () => { try { return own.contentWindow?.loadMedia ? own.contentWindow : null; } catch { return null; } };
+function loadOwn() {
+    return ownReady ??= new Promise(resolve => {
+        own.onload = () => {
+            const win = playerWindow();
+            if (!win) return;
+            const box = win.document.getElementById('player'), video = win.document.querySelector('video');
+            box.addEventListener('mediafail', () => { ownPart = ''; ownFailed = time(); });
+            video.addEventListener('seeked', () => { if (seekFrom) { seekCost = Math.min(4, time() - seekFrom); seekFrom = 0; } });
+            own.onload = null; resolve(win);
+        };
+        own.src = '/player.html';
+    });
+}
+function unloadOwn() { ownPart = ''; blocked = false; own.hidden = true; try { playerWindow()?.unloadMedia(); } catch {} }
+async function followOwn() {
+    const media = state.media;
+    const win = playerWindow() || await loadOwn();
+    if (state?.media !== media) return;
+    const video = win.document.querySelector('video'), playing = state.status === 'playing' && tapped;
+    if (ownPart !== media.url) {
+        if (time() - ownFailed < 3) return;   // it failed just now: asked for again in a moment
+        ownPart = media.url; own.hidden = false; lastSeek = time();
+        const full = url => new URL(url, location.origin).href;
+        win.loadMedia({url: full(media.url), hls: media.hls, title: media.title, start: place(), paused: true, subtitle_tracks: media.tracks.map(t => ({...t, url: full(t.url)}))});
+    }
+    if (!tapped) return;
+    if (video.readyState < 1) return;
+    const end = Number.isFinite(video.duration) ? video.duration - 0.2 : Infinity, want = Math.min(place(), end), off = want - video.currentTime;
+    if (!playing) {
+        if (!video.paused) video.pause();
+        if (Math.abs(off) > 0.1 && !video.seeking) video.currentTime = want;
+        return;
+    }
+    if (video.paused && want < end) video.play().then(() => { blocked = false; }, e => { if (e.name === 'NotAllowedError') blocked = true; });
+    // Far off: jump, a little ahead by what the last jump took. Close: play a touch faster or slower until it fits.
+    if (Math.abs(off) > 1 && !video.seeking && time() - lastSeek > 2.5) {
+        lastSeek = seekFrom = time(); video.currentTime = Math.min(end, want + seekCost);
+    }
+    const rate = state.rate * (Math.abs(off) < 0.06 || Math.abs(off) > 3 ? 1 : 1 + Math.max(-0.08, Math.min(0.08, off * 0.3)));
+    if (Math.abs(video.playbackRate - rate) > 0.004) video.playbackRate = rate;
+}
+
+// ---- west's players (another site in a frame): they take no commands ----
+// So a pause takes the player away and play brings it back at the host's place, with a head start for its loading.
+// Those that report their position tell how far off it is.
+const embed = {
+    frame: null, part: 0, at: 0, from: 0, lead: 5, timed: false, heard: null, moving: false, tries: 0,
+    stop() { this.frame?.remove(); this.frame = null; this.heard = null; $('#catch').hidden = true; },
+    start() {
+        this.stop();
+        const m = state.media, f = this.frame = document.createElement('iframe');
+        f.title = 'Video player'; f.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture'; f.allowFullscreen = true;
+        f.referrerPolicy = m.referrer;
+        if (m.sandbox) f.setAttribute('sandbox', m.sandbox);
+        this.part = state.part; this.at = time(); this.from = Math.max(0, Math.round(place() + (state.status === 'playing' ? this.lead : 0))); this.moving = this.timed = false;
+        f.src = m.url.replace('{t}', this.from);
+        $('#stage').prepend(f);
+    },
+    /** Where this guest's picture is, as well as can be told. */
+    mine() { return this.heard ? this.heard.t + (this.moving ? time() - this.heard.at : 0) : this.from + Math.max(0, time() - this.at - this.lead); },
+    follow() {
+        const m = state.media, timed = m.url.includes('{t}');
+        if (!tapped) return;
+        if (timed || m.live) {
+            if (state.status !== 'playing') { if (this.frame) this.stop(); return; }
+            if (!this.frame || this.part !== state.part) { this.tries = 0; return this.start(); }
+            if (!timed) return;
+            const off = place() - this.mine();
+            if (Math.abs(this.jumped()) > 4) { this.tries = 0; return this.start(); }   // the host went somewhere else
+            if (this.moving && time() - this.at < 40 && Math.abs(off) > 6 && this.tries < 2) { this.tries++; return this.start(); }
+            const late = this.heard && Math.abs(off) > 6;
+            $('#catch').hidden = !late;
+            this.off = late ? Math.round(off) : 0;
+        } else if (!this.frame || this.part !== state.part) this.start();
+    },
+    // The host's place compared with where it was going when this player was opened (or last looked at).
+    line: null,
+    jumped() {
+        const now = place(), was = this.line, at = time();
+        this.line = {part: state.part, t: now, at, rate: state.rate};
+        return was && was.part === state.part && this.at < was.at ? now - (was.t + (at - was.at) * was.rate) : 0;
+    },
+    message(event) {
+        if (!this.frame || event.source !== this.frame.contentWindow) return;
+        let d = event.data;
+        if (typeof d === 'string') { try { d = JSON.parse(d); } catch { return; } }
+        if (!d || typeof d !== 'object') return;
+        d = d.data && typeof d.data === 'object' ? d.data : d;
+        const t = Number(d.currentTime ?? d.timestamp ?? d.time);
+        if (!Number.isFinite(t) || t <= 0) return;
+        const was = this.heard;
+        if (was && t > was.t && !this.moving && t >= this.from - 2) {   // the picture runs: how long it took is the next head start
+            this.moving = true;
+            if (!this.timed) { this.timed = true; this.lead = Math.max(1, Math.min(20, time() - this.at - (t - this.from))); }
+        }
+        if (d.event === 'pause') this.moving = false;
+        this.heard = {t, at: time()};
+    },
+};
+addEventListener('message', event => embed.message(event));
+$('#catch').addEventListener('click', () => { embed.tries = 0; if (state) embed.start(); });
+
+// ---- everything together ----
+function draw() {
+    if (over || !state) return;
+    const m = state.media, title = m.title || 'Watch party';
+    if ($('#title').textContent !== title) $('#title').textContent = document.title = title;
+    if ($('#sub').textContent !== m.sub) $('#sub').textContent = m.sub;
+    const file = m.kind === 'file', exact = file, live = m.live, timed = file || m.url.includes('{t}');
+    if (file) { if (embed.frame) embed.stop(); followOwn().catch(() => { ownPart = ''; ownFailed = time(); }); }
+    else { if (ownPart) unloadOwn(); embed.follow(); }
+    $('#full').hidden = file || !document.documentElement.requestFullscreen;
+    $('#says').textContent = lost ? 'Reconnecting…' : !tapped || exact ? '' : live ? 'Live, not in step to the second'
+        : !timed ? (state.status === 'playing' ? 'This player cannot be kept in step' : hold()[0] + '. Pause yours too.')
+        : embed.off > 0 ? `${embed.off} s behind` : embed.off < 0 ? `${-embed.off} s ahead` : 'In step to a few seconds';
+    if (!tapped || blocked) say(tapped ? 'Ready' : title, tapped ? '' : m.sub, {button: true});
+    else if (state.status !== 'playing' && (timed || live)) say(...hold(), {through: file});
+    else say('');
+}
+$('#tap').addEventListener('click', () => {
+    tapped = true; blocked = false;
+    if (state?.media.kind === 'file') {   // inside the tap: an iPhone lets this very element play with sound from now on
+        const video = playerWindow()?.document.querySelector('video');
+        video?.play().catch(() => {});
+    }
+    draw();
+});
+$('#full').addEventListener('click', () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); });
+
+let lost = false;
+async function ask(path, options, limit) {
+    const sent = time(), r = await fetch(path, {cache: 'no-store', signal: AbortSignal.timeout?.(limit), ...options});
+    const d = await r.json().catch(() => ({}));
+    return {status: r.status, d, sent, got: time()};
+}
+async function run() {
+    if (!/^[\w-]{32}$/.test(token)) return end('This link is not complete', 'Ask for it again.');
+    let joined = false, seen = '', looked = 0;
+    while (!over) {
+        try {
+            let r;
+            if (!joined) r = await ask('/join', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token})}, 15000);
+            else {
+                const quick = time() - looked > 60;   // now and then one that is answered at once, to set the clock by
+                r = await ask('/state' + (seen && !quick ? '?v=' + encodeURIComponent(seen) : ''), {}, 40000);
+                if (r.status === 200) {
+                    if (!seen || quick) { looked = time(); clock(r.d.now, r.sent, r.got); }
+                    state = r.d; seen = state.v;
+                }
+            }
+            if (r.status === 410) return end('This watch party is over', 'The link does not work any more.');
+            if (r.status === 404 && joined) joined = false;
+            else if (r.status === 429 && r.d.error === 'full') { say('This watch party is full', 'Trying again…'); state = null; seen = ''; joined = false; await sleep(8000); continue; }
+            else if (r.status !== 200) throw new Error();
+            else if (!joined) joined = true;
+            lost = false;
+            draw();
+            await sleep(120);
+        } catch { if (over) return; lost = true; draw(); await sleep(2000); }
+    }
+}
+setInterval(draw, 250);
+run();
+</script>
+</body>
+</html>

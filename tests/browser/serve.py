@@ -12,7 +12,9 @@ import server  # noqa: E402
 public = server.public_ip
 server.public_ip = lambda ip: ip == "127.0.0.1" or public(ip)   # only here: the stand-in CDNs are on this PC
 for name, value in json.loads(os.environ.get("TEST_SETTINGS") or "{}").items():
-    if hasattr(server, name):
+    if name.startswith("watch_party."):
+        setattr(server.watch_party, name[12:], value)
+    elif hasattr(server, name):
         setattr(server, name, value)
 
 from animdl.core.codebase.providers import miruro  # noqa: E402

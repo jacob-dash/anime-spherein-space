@@ -31,6 +31,7 @@ Fire TV wrapper app.
 
 - [Features](#features)
 - [How it works](#how-it-works)
+- [Watch party](#watch-party)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
@@ -100,6 +101,10 @@ Fire TV wrapper app.
   settings, Up goes to Previous / Next / Close, Back exits.
 - A [Fire TV app](#fire-tv-app) that shows the site full screen.
 
+**Watch party**
+
+- A button in the player makes a link; people who open it watch along without an account. See [Watch party](#watch-party).
+
 ## How it works
 
 ```mermaid
@@ -133,6 +138,37 @@ flowchart LR
 
 AnimDL is loaded the first time a source is needed, so the server starts quickly and uses about
 9 MB less while nobody is watching.
+
+## Watch party
+
+The owner presses **Watch party** in the player, here or on [West](https://github.com/jacob-dash/west-spherein-space), and sends the
+link that was copied (`https://watch.<domain>/#<token>`). Guests press "Tap to join" and see the player, the title and nothing
+else. They have volume, subtitles and fullscreen; play, pause, place, speed and what is next are the owner's.
+
+- **One party at a time**, on one link: the next episode, another title or the other site takes the guests along. It follows the
+  browser it was started in; on another device "Move it here" takes it over.
+- **It ends** when the owner presses "End party", 15 minutes after their player was last open (until then guests read "Paused, the
+  host stepped away"), or after 12 hours. The link is then dead for good. A reload or a deploy does not end it.
+- **How exact.** Anime plays in this site's own player: guests are within a fraction of a second. West's players are other
+  sites and take no commands: one that reports its position and takes a start time is closed on pause and opened again at the
+  owner's place, to a few seconds; one that reports nothing cannot be followed, and both sides are told so. Live sports only
+  start and stop together.
+- **Six guests at most.** Video from here goes through the server's own upload: measured on two shows, 0.7 to 1.8 Mbit/s for each
+  guest (they get at most 720p where a source has several sizes) and about 0.1 MB of memory, against 12 to 21 Mbit/s of upload.
+  West's players cost nothing here.
+
+How it is built: [`web/party.js`](web/party.js) (the same file in both repos) tells `POST /host` on the watch host what plays, every 5
+seconds and at every change. [`watch_party.py`](watch_party.py) keeps the one party, in memory and as one settings row. Guests
+([`web/watch.html`](web/watch.html)) ask `/state`, which answers when something changes. The watch host is a site of its own at the gateway,
+open to signed-out visitors, with these routes and 404 for all others:
+
+| Method | Path | Who | Purpose |
+| --- | --- | --- | --- |
+| GET | `/`, `/player.html`, the player's files | anyone | The guest page. The token is after `#`, which no browser sends. |
+| POST | `/join` | the link | Trades the token for a cookie (`HttpOnly`, `SameSite=Strict`). 20 tries per address, then one every 6 s. |
+| GET | `/state[?v=]` | guest | What plays and where; waits up to 25 s for news. |
+| GET | `/m/{source}/{n}` | guest | Only addresses of the source being played now. A running transfer is cut when that changes. |
+| GET, POST | `/host` | owner | From the two sites' pages only. The gateway vouches for the owner on the GET, which gives a key for 15 minutes; the POSTs bring the key. |
 
 ## Requirements
 
@@ -199,6 +235,7 @@ Command-line flags take their defaults from environment variables.
 | `ANIMDL_DIR` | `~/animdl` | The AnimDL checkout. |
 | `ANIMEVIEWER_DATA` | `%LOCALAPPDATA%\AnimeViewer` (else `AnimeViewer/` in the repo) | Data folder: log, local token, gzipped player files, JSON fallback. |
 | `SPHERE_LOG_STDOUT` | unset | `1` logs to standard output instead of `server.log`. |
+| `ANIMEVIEWER_WATCH_HOST` | `watch.spherein.space` | The host of [watch parties](#watch-party). Empty: none. |
 | `ANIMEVIEWER_DIRECT` | `on` | `off` sends every video segment through the server (no direct play). |
 | `ANIMEVIEWER_MAX_THREADS` | `512` | Connections handled at once; past that a new one waits 2 s and is closed. |
 | `ANIMEVIEWER_LOCAL_TOKEN_FILE` | `<data>/local-token.txt` | The local write token (made on first start, owner-only permissions). |
@@ -380,6 +417,7 @@ More, each run by hand:
 
 ```sh
 <python with playwright> tests/browser/run.py -v       # the real page, player and server against a recorded source page and fake CDNs
+<python with playwright> tests/browser/party.py -v     # watch parties: the owner here and on west, guests, a stand-in gateway (WEST_REPO)
 <python with playwright> tests/browser/measure.py      # how long from pressing an episode to the picture
 SPHERE_TEST_DATABASE_URL=<throwaway db> python tests/progress_db.py    # progress and stored sources in PostgreSQL
 SPHERE_TEST_DATABASE_URL=<throwaway db> python tests/errors_db.py
@@ -488,6 +526,7 @@ The owner can also download the current build from the site at `/tv.apk`.
 ```text
 .
 ├── server.py             the whole server: sign-in check, AniList calls, AnimDL, relay, limits
+├── watch_party.py        the rules of a watch party
 ├── sphere_auth.py        gateway assertion verifier (generated, do not edit here)
 ├── sphere_kit.py         shared helpers: atomic writes, health body (generated)
 ├── sphere_pg.py          PostgreSQL key-value store with JSON fallback (shared with other sites)
@@ -496,6 +535,8 @@ The owner can also download the current build from the site at `/tv.apk`.
 ├── Dockerfile            container image (needs animdl-src/ in the build context)
 ├── web/
 │   ├── index.html        the single-page app (home, calendar, season, search, my list, player)
+│   ├── watch.html        the page of a watch party's guests
+│   ├── party.js          the owner's side of it (same file in west)
 │   ├── tv.js             TV mode and remote navigation (generated)
 │   ├── manifest.json     web app manifest
 │   └── icon.svg          icon
@@ -504,7 +545,7 @@ The owner can also download the current build from the site at `/tv.apk`.
 │   ├── build.sh          build and sign without Gradle
 │   ├── install.cmd       install over ADB, then turn ADB off
 │   └── AnimeTV.apk       prebuilt app, served at /tv.apk
-└── tests/test_server.py  38 tests, no network or database
+└── tests/                unit tests (no network or database) and browser tests
 ```
 
 ## Troubleshooting

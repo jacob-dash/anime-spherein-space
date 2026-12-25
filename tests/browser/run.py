@@ -3,7 +3,7 @@
     <python with playwright> tests/browser/run.py [-v] [Player.test_name ...]
 
 One headless browser, closed at the end. Settings (environment): ANIME_PYTHON (the server's Python, default
-../animdl/.venv), ANIMDL_DIR (default ../animdl), ANIME_REPO (the folder of the server.py under test, default this one).
+../animdl/.venv), BROWSER_CHANNEL (msedge where Playwright's own browser cannot play H.264), ANIMDL_DIR (default ../animdl), ANIME_REPO (the folder of the server.py under test, default this one).
 Needs ffmpeg. Nothing leaves this PC."""
 import json
 import os
@@ -570,7 +570,7 @@ class Remote(Browser):
 
 if __name__ == "__main__":
     with sync_playwright() as p:
-        BROWSER = p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        BROWSER = p.chromium.launch(channel=os.environ.get("BROWSER_CHANNEL") or None, args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
         try:
             done = unittest.main(exit=False).result
         finally:

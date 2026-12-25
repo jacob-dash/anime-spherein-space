@@ -9,11 +9,13 @@ data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's
 ## Tests
 
 - Run with the server's own interpreter, the animdl checkout's venv (Python 3.13), from this folder:
-  `../animdl/.venv/Scripts/python.exe -m unittest discover -s tests` (76 tests, about 10 s).
+  `../animdl/.venv/Scripts/python.exe -m unittest discover -s tests` (101 tests, about 15 s).
 - They need no network and no database: `tests/test_server.py` sets `SPHERE_PG=off`, a throwaway data folder,
   key, owner list and a NewsMap stand-in before importing `server.py`. Keep it that way for new tests.
 - Browser tests (`tests/browser/run.py`: real page, player and server, recorded source page, fake CDNs; needs Playwright and
   ffmpeg, `ANIMDL_DIR` for an animdl checkout under test): run them after any change to playing, progress or the player.
+  `tests/browser/party.py` does the same for watch parties (with the west checkout in `WEST_REPO`): run it after a change to
+  `watch_party.py`, `web/party.js`, `web/watch.html` or a player. `BROWSER_CHANNEL=msedge` where Playwright's browser has no H.264.
   `tests/browser/measure.py` measures press to picture. `tests/progress_db.py` needs a throwaway PostgreSQL.
 - The pre-push hook (`.githooks/pre-push`) runs the same suite: `sh .githooks/pre-push`. Enable once per clone:
   `git config privacy-guard.localhooks .githooks`. `SPHERE_CHECKS=off git push` skips it.
@@ -41,6 +43,8 @@ data in PostgreSQL (database `anime`). Machine-specific facts are in the owner's
 - `watch_state.py`, `tests/test_watch_state.py` and `tests/progress-vectors.json` (the rules for progress) are the same files
   as in west: change one, copy it. A page sends events with their age, never its copy of the state. The table `progress`
   is still written for the version before December 2026 (see `WatchStore`); stop that only when nobody wants to go back.
+- Watch party (README): the watch host is PUBLIC. Everything not named in `Handler.watch_route` stays 404 there; a guest reaches only the
+  media of the source being played. `web/party.js` is the same file in west: change one, copy it.
 - The player page is animdl's `players/librewolf-player.html`: the page calls its `loadMedia`/`unloadMedia` and listens to
   `mediaload`/`mediafail`. Deploy both repos together (animdl first in time: the old site works with the new player).
 - AniList's terms forbid collecting its data: the search catalogue comes from anime-offline-database and MangaDex only.

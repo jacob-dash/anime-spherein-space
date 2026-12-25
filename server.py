@@ -136,6 +136,7 @@ from sphere_errors import Errors  # noqa: E402
 from sphere_kit import build_info, health, write_atomic  # noqa: E402
 import sphere_pg  # noqa: E402
 import sphere_search  # noqa: E402
+import watch_party  # noqa: E402
 import watch_state  # noqa: E402
 
 sys.path.insert(0, str(ANIMDL))
@@ -184,8 +185,9 @@ OPEN = {   # served without a session
     "/tv.js": (WEB / "tv.js", "text/javascript"),
     "/sphere-ui.css": (WEB / "sphere-ui.css", "text/css"),   # shared theme tokens (auth-spherein-space/clients)
     "/sphere-media.css": (WEB / "sphere-media.css", "text/css"),   # browse UI shared with anime, manga and west
+    "/party.js": (WEB / "party.js", "text/javascript"),   # the owner's side of a watch party (same file in west)
 }
-REVALIDATE = {"/tv.js", "/sphere-ui.css", "/sphere-media.css"}   # change with the page: always asked again (ETag), never stale
+REVALIDATE = {"/tv.js", "/sphere-ui.css", "/sphere-media.css", "/party.js"}   # change with the page: always asked again (ETag), never stale
 MAX_SOURCES = 6
 MEDIA_IDLE = 6 * 3600      # a source nobody has touched for this long is forgotten
 MEDIA_KEPT = 60
@@ -1817,6 +1819,35 @@ def make_source(stream):
     return m, source
 
 
+# --------------------------------------------------------- watch party ----
+# What the owner plays here or on west, for people with a link, on a host of its own (watch_party.py, web/watch.html).
+# The database keeps one row for it in the table settings, so that a restart or a deploy does not end a party.
+
+WATCH_HOST = os.environ.get("ANIMEVIEWER_WATCH_HOST", "watch.spherein.space").strip().lower()   # empty: no parties
+WATCH_COOKIE, WATCH_BROWSER = "__Host-watch", "__Host-watch-owner"
+WATCH_WAIT = 25            # a guest's question is answered after this long at the latest
+WATCH_FILES = {   # all a guest can load besides the page itself
+    "/sphere-ui.css": OPEN["/sphere-ui.css"], "/icon.svg": OPEN["/icon.svg"],
+    **{path: found for path, found in STATIC.items() if path not in OWNER_ONLY_STATIC}}
+party_writer = ThreadPoolExecutor(max_workers=1)   # in order, and never while a guest waits
+join_budget = Budget(20, 1 / 6)      # per address: links tried
+watch_budget = Budget(240, 4)        # per address: everything else but video (one household may hold several guests)
+
+
+def load_party():
+    if not DB.health() and not (time.monotonic() - STARTED < 15 and DB.ready.wait(5)):
+        raise Problem(503, "Just a moment.")
+    return settings.get("party")
+
+
+def save_party(doc):
+    doc = json.loads(json.dumps(doc)) if doc else None
+    party_writer.submit(stored, "party", lambda: settings.put("party", doc) if doc else settings.delete("party"))
+
+
+party = watch_party.Party(load_party, save_party)
+
+
 MEDIA_TYPES = {"application/octet-stream", "application/mp4", "application/vnd.apple.mpegurl", "application/x-mpegurl",
                "binary/octet-stream"}
 
@@ -2136,6 +2167,37 @@ def player_page(raw):
     return (head + PLAYER_EXTRA).encode()
 
 
+# The player as a guest of a watch party gets it: volume, subtitles and fullscreen are theirs, the rest follows the
+# owner (web/watch.html drives it). No remote control support: there is nothing to steer.
+GUEST_PLAYER = """<style>
+#seek, #play, #back, #forward, #settings { display: none !important; }
+#time { margin-left: 0; }
+</style>
+<script>
+(() => {
+    const mine = new Set(['f', 'm', 'escape', 'tab', 'enter', 'shift']);
+    addEventListener('keydown', event => {
+        if (mine.has(event.key.toLowerCase()) || event.target.closest?.('input,select,button')) return;
+        event.stopImmediatePropagation();
+    }, true);
+    addEventListener('click', event => { if (event.target === video && event.detail < 2) { event.stopImmediatePropagation(); wake(); } }, true);
+    for (const action of ['play', 'pause', 'stop', 'seekbackward', 'seekforward', 'seekto'])
+        try { navigator.mediaSession.setActionHandler(action, () => {}); } catch {}
+    // This PC's upload is shared by all guests: 720p is enough for them where the source has it.
+    player.addEventListener('mediaload', event => event.detail.hls?.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+        const fits = data.levels.map((level, i) => level.height && level.height <= 720 ? i : -1).filter(i => i >= 0);
+        if (fits.length) event.detail.hls.autoLevelCapping = Math.max(...fits);
+    }));
+})();
+</script>
+</html>"""
+
+
+def guest_player_page(raw):
+    head, _, _ = player_page(raw).decode().replace('<script src="/tv.js"></script>\n', "", 1).rpartition("</html>")
+    return (head + GUEST_PLAYER).encode()
+
+
 # Files are kept in memory with an ETag, and read again only when they change on disk.
 _assets, _assets_lock = {}, threading.Lock()
 
@@ -2145,13 +2207,16 @@ INLINE_SCRIPT = re.compile(rb"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.S 
 # Content-Security-Policy of the pages: scripts only from this site or the page's own inline scripts
 # (by hash, worked out from the file), so text from AniList or a source can never run as script.
 APP_CSP = ("default-src 'self'; script-src 'self' {scripts} 'report-sample'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; "
-           "media-src 'self' blob:; connect-src 'self'; frame-src 'self'; worker-src 'self' blob:; font-src 'self' data:; "
+           "media-src 'self' blob:; connect-src 'self' {watch}; frame-src 'self'; worker-src 'self' blob:; font-src 'self' data:; "
            "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'; report-uri /csp-report")
 # The player also fetches video straight from CDNs that allow it (direct play), and renders ASS subtitles in WebAssembly.
 PLAYER_CSP = ("default-src 'self'; script-src 'self' {scripts} 'report-sample' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
               "img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' https:; worker-src 'self' blob:; "
               "font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; "
               "report-uri /csp-report")
+# The page of a watch party. West's players are other sites in a frame, hence frame-src https:.
+WATCH_CSP = ("default-src 'none'; script-src {scripts}; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; "
+             "frame-src 'self' https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 MESSAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 DATA_CSP = "default-src 'none'; frame-ancestors 'none'"
 
@@ -2264,18 +2329,18 @@ def asset(path, transform=None, csp=None, big=False):
     """(body, etag, Content-Security-Policy or None, gzipped body or None) of a file, or None when it is missing.
     big (the player's scripts, the 2 MB subtitle renderer): not kept in memory. The body is None, and the last
     item is the path of the gzipped copy on disk, or None."""
-    found = _assets.get(path)
+    found = _assets.get((path, transform))   # the player page has a second form, for guests of a watch party
     if found is None:
         def parse(raw):
             body = transform(raw) if transform else raw
-            policy = csp.format(scripts=script_hashes(body)) if csp else None
+            policy = csp.format(scripts=script_hashes(body), watch=f"https://{WATCH_HOST}" if WATCH_HOST else "") if csp else None
             tag = hashlib.blake2b(body, digest_size=12).hexdigest()
             if big:
                 return None, f'"{tag}"', policy, packed_file(Path(path), tag, body)
             packed = gzip.compress(body, 9, mtime=0) if len(body) >= GZIP_MIN else body
             return body, f'"{tag}"', policy, packed if len(packed) < len(body) else None
         with _assets_lock:
-            found = _assets.setdefault(path, WatchedFile(path, parse))
+            found = _assets.setdefault((path, transform), WatchedFile(path, parse))
     return found.get()
 
 
@@ -2318,6 +2383,7 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second copy bind the same port and take half the requests;
     # take the port exclusively instead, so a second copy fails to start.
     allow_reuse_address = os.name != "nt"
+    watch_host, watch_origins = "", frozenset()   # no watch parties unless main() says where
 
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(MAX_THREADS)
@@ -2519,7 +2585,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             try:
-                self.json(502, {"error": "AnimDL could not get that. Try again, or another title."})
+                self.json(502, {"error": "AnimDL could not get that. Try again, or another title." if self.public else "That did not work. Try again."})
             except Exception:
                 self.close_connection = True
         finally:
@@ -2545,6 +2611,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_route(self):
         server = self.server
         host = self.headers.get("Host", "").lower()
+        if server.watch_host and host == server.watch_host:
+            return self.watch_route()
         if host not in server.hosts:
             self.close_connection = True
             return self.json(403, {"error": "forbidden"})
@@ -2741,12 +2809,93 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"sources": later_streams(one("id"))})
         return self.json(404, {"error": "Not found"})
 
+    # ---- the watch host: a public one, so everything not named here is 404 ----
+    def cookie(self, name):
+        for part in "; ".join(self.headers.get_all("Cookie") or []).split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return ""
+
+    def watch_route(self):
+        url, method = urlsplit(self.path), self.command
+        path, query = url.path, parse_qs(url.query)
+        if path == "/host":
+            return self.watch_owner()
+        if method == "POST":
+            if path != "/join":
+                return self.send(404, "Not found")
+            if self.headers.get("Origin") != f"https://{self.server.watch_host}":
+                return self.send(403, "Forbidden")
+            join_budget.take(self.visitor(), 1)
+            token, (kept, _, guest) = self.body().get("token"), self.cookie(WATCH_COOKIE).partition(".")
+            if not (kept == token and watch_party.NAME.fullmatch(guest)):
+                guest = secrets.token_urlsafe(12)
+            joined = party.join(token, guest)
+            if not joined:
+                return self.json(*((410, {"error": "ended"}) if joined is None else (429, {"error": "full"})))
+            return self.json(200, {}, {"Set-Cookie": f"{WATCH_COOKIE}={token}.{guest}; Path=/; Max-Age={watch_party.LONGEST}; Secure; HttpOnly; SameSite=Strict"})
+        if path == "/":
+            return self.file(WEB / "watch.html", "text/html; charset=utf-8", "private, no-cache", csp=WATCH_CSP)
+        if path == "/player.html":
+            return self.file(PLAYERS / "librewolf-player.html", "text/html; charset=utf-8", "private, no-cache", guest_player_page, PLAYER_CSP)
+        if path in WATCH_FILES:
+            return self.file(*WATCH_FILES[path], big=path in STATIC)
+        token, _, guest = self.cookie(WATCH_COOKIE).partition(".")
+        if path not in ("/state",) and not path.startswith("/m/") or not watch_party.NAME.fullmatch(guest) or self.from_elsewhere():
+            return self.send(404, "Not found")
+        if path == "/state":
+            watch_budget.take(self.visitor(), 1)
+            seen = (query.get("v") or [""])[0]
+            view = party.watch(token, guest, seen, WATCH_WAIT if seen and method != "HEAD" else 0)
+            if not view:
+                return self.json(*((410, {"error": "ended"}) if view is None else (429, {"error": "full"})))
+            return self.json(200, view)
+        may = lambda: party.may_fetch(token, guest, path.split("/")[2])  # noqa: E731
+        if not may():
+            return self.send(404, "Not found", extra=MEDIA_CSP)
+        visitor = "watch:" + guest
+        if not relay_start(visitor):
+            return self.send(429, "Too many videos at once", extra={**MEDIA_CSP, "Retry-After": "2"})
+        try:
+            return self.media(path, (query.get("relay") or [""])[0] == "1", may)
+        finally:
+            relay_end(visitor)
+
+    def watch_owner(self):
+        """The owner's page, here or on west. A GET carries the gateway's word for who asks and gives a key; the gateway
+        gives no such word for a POST from another host, so those bring the key."""
+        origin = self.headers.get("Origin") or ""
+        if origin not in self.server.watch_origins:
+            return self.send(404, "Not found")
+        cors = {"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"}
+        watch_budget.take(self.visitor(), 1)
+        if self.command == "GET":
+            user = self.server.gate.sphere(self.headers.get("X-Sphere-Auth"), self.server.watch_host)
+            if not user or user["guest"]:
+                return self.send(404, "Not found", extra=cors)
+            browser = self.cookie(WATCH_BROWSER)
+            if not watch_party.TOKEN.fullmatch(browser):
+                browser = secrets.token_urlsafe(24)
+            return self.json(200, {"key": party.key_for(browser), **party.for_owner(browser)},
+                             {**cors, "Set-Cookie": f"{WATCH_BROWSER}={browser}; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Strict"})
+        if self.command != "POST":
+            return self.send(404, "Not found")
+        sent = self.body(32 * 1024)
+        browser = party.browser_of(sent.get("key"))
+        if not browser:
+            return self.json(403, {"error": "key"}, cors)
+        try:
+            return self.json(200, party.steer(browser, sent), cors)
+        except ValueError:
+            return self.json(400, {"error": "Bad request"}, cors)
+
     def playlist(self, m, text, base, relay_only):
         body = m.playlist(text.lstrip("\ufeff"), base, relay_only)
         m.save()   # before the player knows these addresses: it may ask for them from the next copy of this server
         return self.send(200, body, "application/vnd.apple.mpegurl", MEDIA_CSP)
 
-    def media(self, path, relay_only=False):
+    def media(self, path, relay_only=False, may=None):
         _, _, source, key = path.split("/", 3) if path.count("/") == 3 else ("", "", "", "")
         m = find_media(source, key)
         target = m.urls.get(key) if m else None
@@ -2796,6 +2945,9 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(first)
                     for chunk in chunks:
+                        if may and not may():   # the party ended, or went on to something else
+                            self.close_connection = True
+                            return None
                         self.wfile.write(chunk)
                 except (httpx.HTTPError, OSError):
                     self.close_connection = True   # headers are out: all that is left is to hang up
@@ -2946,6 +3098,8 @@ def main():
     global PUBLIC_ORIGIN
     PUBLIC_ORIGIN = f"https://{server.hostname}"
     server.hosts = {server.hostname, f"127.0.0.1:{args.port}", f"localhost:{args.port}"}
+    server.watch_host = WATCH_HOST
+    server.watch_origins = {f"https://{server.hostname}", "https://" + server.hostname.replace("anime.", "west.", 1)}
     server.gate = Gate()
     server.local_token = local_token()
     ERRORS.install().start()

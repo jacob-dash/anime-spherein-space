@@ -369,6 +369,7 @@ body.playing .info { padding-top: 8px; }
 .ctrls .ghost { width: 42px; height: 42px; display: grid; place-items: center; padding: 0; border-radius: 13px; border: 0; background: none; color: var(--muted); box-shadow: inset 0 0 0 1px var(--line); transition: color .15s, background-color .15s; }
 .ctrls .ghost:hover { color: var(--text); background: var(--panel-2); }
 .ctrls .ghost svg { width: 17px; height: 17px; }
+.ctrls .pty-btn { order: 1; } .ctrls #closePlayer { order: 2; } .ctrls .pty-btn .lbl { display: none; }
 /* Phone: the name gets its own line, the controls share the next one. */
 @media (max-width: 999px) {
     .playbar .what { flex-basis: 100%; }
@@ -533,6 +534,7 @@ html.tv .featnav, html.tv .wide .x { display: none !important; }
 html.tv .rail { margin: -22px 0 -16px; padding: 22px var(--gr) 26px var(--gl); scroll-padding: 0 var(--gl); }
 </style>
 <script src="/tv.js"></script>
+<script src="/party.js"></script>
 </head>
 <body>
 <header>
@@ -1526,6 +1528,7 @@ function player() {
 const playerWindow = () => { try { return frame.contentWindow.loadMedia ? frame.contentWindow : null; } catch { return null; } };
 function stopPlayer() {
     playRun++;
+    window.Party?.detach();
     clearTimeout(startTimer); clearTimeout(playerLate);
     playerLoad = session = null;
     frame.onload = null;
@@ -1776,6 +1779,8 @@ const playerVideo = () => { try { return frame.contentWindow.document.querySelec
 function attachPlayer(win) {
     const video = win.document.querySelector('video');
     skipButton(win, video);
+    for (const what of ['loadedmetadata', 'playing', 'pause', 'waiting', 'seeking', 'seeked', 'ratechange', 'ended']) video.addEventListener(what, () => window.Party?.poke());
+    window.Party?.attach(party);
     win.document.getElementById('player').addEventListener('mediafail', () => { if (session) sourceFailed(session, 'This source could not be played.'); });
     video.addEventListener('playing', () => {
         const s = session;
@@ -1815,6 +1820,20 @@ function attachPlayer(win) {
         if (following != null) { toast(`Up next: episode ${following}`); go(following); } else drawEpisodes();
     });
 }
+// A watch party (party.js) shows its guests what plays here.
+const party = {
+    slot: () => $('.ctrls'), tone: 'ghost',
+    ready: pullProgress(0).then(() => writable === true),
+    media() {
+        const s = session;
+        return s?.started ? {kind: 'file', url: s.source.url, hls: Boolean(s.source.hls), title: s.show.name, sub: `Episode ${s.show.episode}`,
+            tracks: s.source.subtitle_tracks.map(t => ({url: t.url, label: t.label || '', language: t.language || ''}))} : null;
+    },
+    state() {
+        const v = playerVideo();
+        return {t: v?.currentTime || 0, playing: Boolean(v && !v.paused && !v.ended && !v.seeking && v.readyState > 2), rate: v?.playbackRate || 1};
+    },
+};
 // A source that hangs says nothing: the picture just stops.
 setInterval(() => {
     const s = session, video = s?.started && !s.waiting && playerVideo();
